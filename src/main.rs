@@ -1,35 +1,42 @@
-use reqwest;
-use serde::Deserialize;
+use std::io::{self, Write};
 
-#[derive(Deserialize, Debug)]
-struct WishlistItem {
-    appid: u32,
-    priority: u32,
-    date_added: u64,
-}
+use std::sync::{Arc, Mutex};
 
-#[derive(Deserialize, Debug)]
-struct WishlistData {
-    items: Vec<WishlistItem>,
-}
-
-#[derive(Deserialize, Debug)]
-struct SteamWishListResponse {
-    response: WishlistData,
-}
+mod discord;
+mod ggdeals;
+mod steam;
 
 #[tokio::main]
-async fn getr() -> std::result::Result<SteamWishListResponse, reqwest::Error> {
-    return reqwest::get(
-        "https://api.steampowered.com/IWishlistService/GetWishlist/v1/?steamid=76561198800149689",
-    )
-    .await?
-    .json::<SteamWishListResponse>()
-    .await;
-}
+async fn main() -> reqwest::Result<()> {
+    let steam = steam::SteamRequests::new().await?;
+    let lol = steam.get_appids();
+    println!("result {:?}", lol);
 
-fn main() -> Result<(), reqwest::Error> {
-    let result = getr();
-    println!("result {:?}", result?.response.items[0]);
+    let handler = Arc::new(Mutex::new(ggdeals::GGDealsHandler::new(
+        lol,
+        "fi".to_string(),
+    )));
+    let _ = tokio::spawn(discord::run(handler.clone()));
+    loop {
+        print!("> ");
+        io::stdout().flush().unwrap();
+
+        let mut input = String::new();
+
+        io::stdin()
+            .read_line(&mut input)
+            .expect("Failed to read line");
+
+        let trimmed = input.trim().to_lowercase();
+
+        if trimmed == "quit" {
+            println!("bye");
+            break;
+        } else if trimmed == "print" {
+            println!("{:?}", handler.lock().unwrap().get_current_prices());
+        } else if trimmed == "retail" {
+            println!("{:#?}", handler.lock().unwrap().get_retail_prices());
+        }
+    }
     Ok(())
 }
