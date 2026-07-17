@@ -1,7 +1,10 @@
 use dotenvy::dotenv;
 use itertools::Itertools;
 use serde::Deserialize;
-use std::{collections::HashMap, env};
+use std::{
+    collections::{BTreeMap, HashMap},
+    env,
+};
 
 #[derive(Debug)]
 pub struct DisplayPrice {
@@ -40,7 +43,8 @@ pub struct GGDealsHandler {
     api_key: String,
     region: String,
     gg_deals_data: HashMap<String, Option<GamePrices>>,
-    last_updated: std::time::Instant,
+    last_updated_instant: std::time::Instant,
+    last_updated_timestamp: chrono::DateTime<chrono::Local>,
 }
 
 impl GGDealsHandler {
@@ -53,7 +57,8 @@ impl GGDealsHandler {
             api_key,
             region,
             gg_deals_data: HashMap::new(),
-            last_updated: std::time::Instant::now(),
+            last_updated_instant: std::time::Instant::now(),
+            last_updated_timestamp: chrono::Local::now(),
         }
     }
 
@@ -70,20 +75,21 @@ impl GGDealsHandler {
 
         if response.success {
             self.gg_deals_data = response.data;
-            self.last_updated = std::time::Instant::now();
+            self.last_updated_instant = std::time::Instant::now();
+            self.last_updated_timestamp = chrono::Local::now();
         }
         Ok(())
     }
 
     pub async fn update_prices_if_stale(&mut self) -> reqwest::Result<()> {
-        if self.gg_deals_data.is_empty() || self.last_updated.elapsed().as_secs() > 180 {
+        if self.gg_deals_data.is_empty() || self.last_updated_instant.elapsed().as_secs() > 180 {
             self.update_price_list().await?;
         }
 
         Ok(())
     }
 
-    pub fn get_retail_prices(&mut self) -> HashMap<String, String> {
+    pub fn get_retail_prices(&mut self) -> BTreeMap<String, String> {
         self.gg_deals_data
             .values()
             .filter_map(|game| {
@@ -91,6 +97,20 @@ impl GGDealsHandler {
                     (
                         g.title.clone(),
                         g.prices.current_retail.clone().unwrap_or_default(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    pub fn get_keyshop_prices(&mut self) -> BTreeMap<String, String> {
+        self.gg_deals_data
+            .values()
+            .filter_map(|game| {
+                game.as_ref().map(|g| {
+                    (
+                        g.title.clone(),
+                        g.prices.current_keyshops.clone().unwrap_or_default(),
                     )
                 })
             })
@@ -110,5 +130,9 @@ impl GGDealsHandler {
                 })
             })
             .collect()
+    }
+
+    pub fn get_last_refresh(&self) -> chrono::DateTime<chrono::Local> {
+        self.last_updated_timestamp
     }
 }
