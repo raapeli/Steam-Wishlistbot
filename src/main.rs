@@ -3,6 +3,9 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+use tracing::info;
+use tracing_subscriber::{EnvFilter, fmt, prelude::*};
+
 mod discord;
 mod ggdeals;
 mod steam;
@@ -20,13 +23,21 @@ async fn supervice_service(
     handler: Arc<Mutex<ggdeals::GGDealsHandler>>,
 ) {
     let mut delay = std::time::Duration::from_secs(1);
+    info!("Starting service {name}...");
 
     loop {
         match service_fn(handler.clone()).await {
             Ok(_) => {
+                info!("Service {} completed succesfully", name);
                 delay = std::time::Duration::from_secs(1);
             }
             Err(err) => {
+                tracing::error!(
+                    "Service {} exited with error: {}. Retrying in {}",
+                    name,
+                    err,
+                    delay.as_secs()
+                );
                 tokio::time::sleep(delay).await;
                 delay = std::cmp::min(delay * 2, std::time::Duration::from_secs(60));
             }
@@ -44,7 +55,7 @@ fn run_update_service(
     handler: Arc<Mutex<ggdeals::GGDealsHandler>>,
 ) -> futures::future::BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
     Box::pin(async move {
-        let period = std::time::Duration::from_secs(180);
+        let period = std::time::Duration::from_secs(60 * 60 * 6);
         let mut timer = tokio::time::interval(period);
 
         loop {
@@ -59,6 +70,10 @@ fn run_update_service(
 
 #[tokio::main]
 async fn main() -> reqwest::Result<()> {
+    tracing_subscriber::registry()
+        .with(fmt::layer())
+        .with(EnvFilter::from_default_env())
+        .init();
     let steam = steam::SteamRequests::new().await?;
     let lol = steam.get_appids();
     println!("result {:?}", lol);
@@ -67,6 +82,8 @@ async fn main() -> reqwest::Result<()> {
         lol,
         "fi".to_string(),
     )));
+
+    // Spawn services
     tokio::spawn(supervice_service(
         "Discord bot",
         run_discord_bot,
@@ -78,6 +95,8 @@ async fn main() -> reqwest::Result<()> {
         run_update_service,
         handler.clone(),
     ));
+
+    //TODO: Make the cli a service also
     loop {
         print!("> ");
         io::stdout().flush().unwrap();

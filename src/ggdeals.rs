@@ -38,6 +38,7 @@ struct GGDealsResponse {
     data: HashMap<String, Option<GamePrices>>,
 }
 
+#[derive(Debug)]
 pub struct GGDealsHandler {
     ids: Vec<u32>,
     api_key: String,
@@ -89,28 +90,54 @@ impl GGDealsHandler {
         Ok(())
     }
 
-    pub fn get_retail_prices(&mut self) -> BTreeMap<String, String> {
+    pub fn get_retail_prices(&mut self) -> BTreeMap<String, (String, String)> {
         self.gg_deals_data
             .values()
             .filter_map(|game| {
                 game.as_ref().map(|g| {
                     (
                         g.title.clone(),
-                        g.prices.current_retail.clone().unwrap_or_default(),
+                        (
+                            format!(
+                                "{}/{}€",
+                                g.prices
+                                    .current_retail
+                                    .clone()
+                                    .unwrap_or_else(|| "-".to_string()),
+                                g.prices
+                                    .historical_retail
+                                    .clone()
+                                    .unwrap_or_else(|| "-".to_string())
+                            ),
+                            g.url.clone(),
+                        ),
                     )
                 })
             })
             .collect()
     }
 
-    pub fn get_keyshop_prices(&mut self) -> BTreeMap<String, String> {
+    pub fn get_keyshop_prices(&mut self) -> BTreeMap<String, (String, String)> {
         self.gg_deals_data
             .values()
             .filter_map(|game| {
                 game.as_ref().map(|g| {
                     (
                         g.title.clone(),
-                        g.prices.current_keyshops.clone().unwrap_or_default(),
+                        (
+                            format!(
+                                "{}/{}€",
+                                g.prices
+                                    .current_keyshops
+                                    .clone()
+                                    .unwrap_or_else(|| "-".to_string()),
+                                g.prices
+                                    .historical_keyshops
+                                    .clone()
+                                    .unwrap_or_else(|| "-".to_string())
+                            ),
+                            g.url.clone(),
+                        ),
                     )
                 })
             })

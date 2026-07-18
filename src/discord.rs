@@ -1,5 +1,4 @@
 use poise::serenity_prelude as serenity;
-use std::ops::Div;
 use std::sync::Arc;
 use std::{env, vec};
 use tokio::sync::Mutex;
@@ -41,7 +40,7 @@ impl PriceType {
 async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Result<(), PoError> {
     let mut price_type = initial_price_type;
 
-    let mut all_prices: Vec<(String, String)> = {
+    let mut all_prices: Vec<(String, (String, String))> = {
         let mut h = ctx.data().handler.lock().await;
         match price_type {
             PriceType::Retail => h.get_retail_prices().into_iter().collect(),
@@ -49,13 +48,13 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         }
     };
     let mut total_items = all_prices.len();
-    let items_per_page = 20;
+    let items_per_page = 21;
     let mut total_pages = total_items.div_ceil(items_per_page);
     let mut current_page = 0;
 
     async fn make_page_reply(
         page: usize,
-        all_prices: &[(String, String)],
+        all_prices: &[(String, (String, String))],
         price_type: PriceType,
         items_per_page: usize,
         total_pages: usize,
@@ -95,7 +94,11 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         let embed = serenity::CreateEmbed::new()
             .title(price_type.display_title())
             .description(format!("cur page {}", page))
-            .fields(page_items.iter().map(|(x, y)| (x, y, true)))
+            .fields(
+                page_items
+                    .iter()
+                    .map(|(title, (price, url))| (title, format!("[{price}]({url})"), true)),
+            )
             .footer(serenity::CreateEmbedFooter::new("GGDealsHandler bot"))
             .timestamp(serenity::Timestamp::from(
                 ctx_data.handler.lock().await.get_last_refresh(),
