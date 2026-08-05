@@ -3,10 +3,54 @@ use itertools::Itertools;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    env,
+    env, fmt,
 };
 
 use crate::steam::SteamRequests;
+
+#[derive(Debug)]
+pub enum ApiError {
+    UnsuccesfulResponse,
+    UnexpectedResponse(String),
+    Http(reqwest::Error),
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApiError::UnsuccesfulResponse => write!(f, "Unsuccesfull response from gg.deals"),
+            ApiError::UnexpectedResponse(msg) => {
+                write!(f, "gg.deals returned unexpected msg: {msg}")
+            }
+            ApiError::Http(e) => write!(f, "HTTP error {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ApiError::Http(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<reqwest::Error> for ApiError {
+    fn from(err: reqwest::Error) -> Self {
+        ApiError::Http(err)
+    }
+}
+
+fn currency_symbol(cur: &str) -> &str {
+    match cur {
+        "EUR" => "€",
+        "USD" => "$",
+        "GBP" => "£",
+        "JPY" => "¥",
+        _ => cur,
+    }
+}
 
 #[derive(Debug)]
 pub struct DisplayPrice {
@@ -69,7 +113,7 @@ impl GGDealsHandler {
 
     //TODO: Update in 100 item chunks
     //TODO: Handle success: false in response
-    async fn update_price_list(&mut self) -> reqwest::Result<()> {
+    async fn update_price_list(&mut self) -> Result<(), ApiError> {
         let response: GGDealsResponse = reqwest::get(format!(
             "https://api.gg.deals/v1/prices/by-steam-app-id/?key={}&ids={}&region={}",
             self.api_key,
@@ -83,13 +127,17 @@ impl GGDealsHandler {
         self.apply_response(response)
     }
 
-    fn apply_response(&mut self, response: GGDealsResponse) -> reqwest::Result<()> {
+    fn apply_response(&mut self, response: GGDealsResponse) -> Result<(), ApiError> {
         if response.success {
             self.gg_deals_data = response.data;
             self.last_updated_instant = std::time::Instant::now();
             self.last_updated_timestamp = chrono::Local::now();
+            Ok(())
+        } else if !response.success {
+            Err(ApiError::UnsuccesfulResponse)
+        } else {
+            Err(ApiError::UnexpectedResponse(format!("{:?}", response)))
         }
-        Ok(())
     }
 
     //TODO: Doesn't scale very well
@@ -103,7 +151,7 @@ impl GGDealsHandler {
             .collect();
     }
 
-    pub async fn add_user(&mut self, discord_id: u64, steam_id: u64) -> reqwest::Result<()> {
+    pub async fn add_user(&mut self, discord_id: u64, steam_id: u64) -> Result<(), ApiError> {
         let appids = SteamRequests::new(steam_id).await?.get_appids();
 
         self.ids.extend(appids.iter().cloned());
@@ -157,7 +205,7 @@ impl GGDealsHandler {
             .collect()
     }
 
-    pub async fn update_prices_if_stale(&mut self) -> reqwest::Result<()> {
+    pub async fn update_prices_if_stale(&mut self) -> Result<(), ApiError> {
         if (self.gg_deals_data.is_empty() || self.last_updated_instant.elapsed().as_secs() > 180)
             && !self.users.is_empty()
         {
@@ -200,9 +248,10 @@ impl GGDealsHandler {
                     g.title.clone(),
                     (
                         format!(
-                            "{}/{}€",
+                            "{}/{} {}",
                             g.prices.current_retail.as_deref().unwrap_or("-"),
                             g.prices.historical_retail.as_deref().unwrap_or("-"),
+                            currency_symbol(&g.prices.currency),
                         ),
                         g.url.clone(),
                     ),
@@ -244,9 +293,10 @@ impl GGDealsHandler {
                     g.title.clone(),
                     (
                         format!(
-                            "{}/{}€",
+                            "{}/{} {}",
                             g.prices.current_keyshops.as_deref().unwrap_or("-"),
                             g.prices.historical_keyshops.as_deref().unwrap_or("-"),
+                            currency_symbol(&g.prices.currency),
                         ),
                         g.url.clone(),
                     ),
@@ -326,10 +376,10 @@ mod tests {
 
         assert_eq!(prices.len(), 2);
         let (price, url) = prices.get("Game One").unwrap();
-        assert_eq!(price, "10.00/-€");
+        assert_eq!(price, "10.00/- €");
         assert_eq!(url, "https://gg.deals/game/Game One/");
         let (price, _) = prices.get("No Prices").unwrap();
-        assert_eq!(price, "-/-€");
+        assert_eq!(price, "-/- €");
     }
 
     #[test]
@@ -345,10 +395,10 @@ mod tests {
 
         assert_eq!(prices.len(), 2);
         let (price, url) = prices.get("Game One").unwrap();
-        assert_eq!(price, "8.00/-€");
+        assert_eq!(price, "8.00/- €");
         assert_eq!(url, "https://gg.deals/game/Game One/");
         let (price, _) = prices.get("No Prices").unwrap();
-        assert_eq!(price, "-/-€");
+        assert_eq!(price, "-/- €");
     }
 
     #[test]
@@ -430,7 +480,8 @@ mod tests {
     #[test]
     fn ggdeals_success_response_updates_cache() {
         let mut h = handler();
-        h.gg_deals_data.insert(1, Some(game("Old", Some("10"), None)));
+        h.gg_deals_data
+            .insert(1, Some(game("Old", Some("10"), None)));
         let response = GGDealsResponse {
             success: true,
             data: HashMap::from([(1, Some(game("New", Some("20"), None)))]),
@@ -446,7 +497,8 @@ mod tests {
     #[test]
     fn ggdeals_success_false_response_is_an_error() {
         let mut h = handler();
-        h.gg_deals_data.insert(1, Some(game("Old", Some("10"), None)));
+        h.gg_deals_data
+            .insert(1, Some(game("Old", Some("10"), None)));
         let response = GGDealsResponse {
             success: false,
             data: HashMap::new(),
