@@ -260,7 +260,7 @@ async fn menu(ctx: Context<'_>) -> Result<(), PoError> {
 
         let _ = match press.data.custom_id.as_str() {
             "retail_prices" => paginate_prices(ctx, PriceType::Retail).await,
-            "keyshop_prices" => paginate_prices(ctx, PriceType::Retail).await,
+            "keyshop_prices" => paginate_prices(ctx, PriceType::Keyshop).await,
             _ => todo!(),
         };
     } else {
