@@ -313,7 +313,7 @@ async fn addwishlist(
         .add_user(ctx.author().id.get(), steam_id)
         .await?;
 
-    ctx.say(format!("User {steam_id} tracked")).await?;
+    ctx.reply(format!("User {steam_id} tracked")).await?;
     Ok(())
 }
 
@@ -330,7 +330,7 @@ async fn rmwishlist(
         .await
         .remove_user(ctx.author().id.get(), steam_id);
 
-    ctx.say(format!("User {steam_id} untracked")).await?;
+    ctx.reply(format!("User {steam_id} untracked")).await?;
     Ok(())
 }
 
