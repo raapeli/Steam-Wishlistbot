@@ -1,4 +1,4 @@
-use poise::serenity_prelude::{self as serenity, Result};
+use poise::serenity_prelude as serenity;
 use std::sync::Arc;
 use std::{env, vec};
 use tokio::sync::Mutex;
@@ -299,6 +299,18 @@ pub async fn help(
     Ok(())
 }
 
+/// Register the bot to send you direct messages
+#[poise::command(prefix_command, slash_command)]
+pub async fn register(ctx: Context<'_>) -> Result<(), PoError> {
+    ctx.author()
+        .direct_message(
+            &ctx,
+            serenity::CreateMessage::default().content("Welcome to dms"),
+        )
+        .await?;
+    Ok(())
+}
+
 /// Add a steam user whose wishlist to track
 #[poise::command(slash_command, prefix_command)]
 async fn addwishlist(
@@ -414,6 +426,7 @@ pub async fn run(handler: Arc<Mutex<GGDealsHandler>>) -> std::result::Result<(),
                 addwishlist(),
                 rmwishlist(),
                 help(),
+                register(),
             ],
             prefix_options: poise::PrefixFrameworkOptions {
                 prefix: Some(".".into()),
