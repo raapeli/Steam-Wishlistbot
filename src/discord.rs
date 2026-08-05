@@ -279,10 +279,31 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
     Ok(())
 }
 
-#[poise::command(slash_command, prefix_command)]
-async fn register(
+/// Show this help menu
+#[poise::command(prefix_command, track_edits, slash_command)]
+pub async fn help(
     ctx: Context<'_>,
-    #[description = "SteamID64"] steam_id: u64,
+    #[description = "Specific command to show help about"]
+    #[autocomplete = "poise::builtins::autocomplete_command"]
+    command: Option<String>,
+) -> Result<(), PoError> {
+    poise::builtins::help(
+        ctx,
+        command.as_deref(),
+        poise::builtins::HelpConfiguration {
+            extra_text_at_bottom: "Type .help [command] for help on a specific command.",
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Add a steam user whose wishlist to track
+#[poise::command(slash_command, prefix_command)]
+async fn addwishlist(
+    ctx: Context<'_>,
+    #[description = "SteamID64 to track"] steam_id: u64,
 ) -> Result<(), PoError> {
     ctx.defer().await?;
     ctx.data()
@@ -292,20 +313,40 @@ async fn register(
         .add_user(ctx.author().id.get(), steam_id)
         .await?;
 
-    ctx.say(format!("User {steam_id} registered")).await?;
+    ctx.say(format!("User {steam_id} tracked")).await?;
     Ok(())
 }
 
+/// Remove a steam user from being tracked
+#[poise::command(slash_command, prefix_command)]
+async fn rmwishlist(
+    ctx: Context<'_>,
+    #[description = "SteamID64 to untrack"] steam_id: u64,
+) -> Result<(), PoError> {
+    ctx.defer().await?;
+    ctx.data()
+        .handler
+        .lock()
+        .await
+        .remove_user(ctx.author().id.get(), steam_id);
+
+    ctx.say(format!("User {steam_id} untracked")).await?;
+    Ok(())
+}
+
+/// Show current and historical lows from official stores
 #[poise::command(slash_command, prefix_command)]
 async fn retail(ctx: Context<'_>) -> Result<(), PoError> {
     paginate_prices(ctx, PriceType::Retail).await
 }
 
+/// Show current and historical lows from keyshops
 #[poise::command(slash_command, prefix_command)]
 async fn keyshop(ctx: Context<'_>) -> Result<(), PoError> {
     paginate_prices(ctx, PriceType::Keyshop).await
 }
 
+/// Enter a menu for choosing options with buttons
 #[poise::command(slash_command, prefix_command)]
 async fn menu(ctx: Context<'_>) -> Result<(), PoError> {
     let retail_price_btn = serenity::CreateButton::new("retail_prices")
@@ -366,7 +407,14 @@ pub async fn run(handler: Arc<Mutex<GGDealsHandler>>) -> std::result::Result<(),
 
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
-            commands: vec![menu(), retail(), keyshop(), register()],
+            commands: vec![
+                menu(),
+                retail(),
+                keyshop(),
+                addwishlist(),
+                rmwishlist(),
+                help(),
+            ],
             prefix_options: poise::PrefixFrameworkOptions {
                 prefix: Some(".".into()),
                 edit_tracker: Some(Arc::new(poise::EditTracker::for_timespan(

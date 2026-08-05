@@ -231,8 +231,8 @@ impl GGDealsHandler {
                     (
                         format!(
                             "{}/{}€",
-                            g.prices.current_retail.as_deref().unwrap_or("-"),
-                            g.prices.historical_retail.as_deref().unwrap_or("-"),
+                            g.prices.current_keyshops.as_deref().unwrap_or("-"),
+                            g.prices.historical_keyshops.as_deref().unwrap_or("-"),
                         ),
                         g.url.clone(),
                     ),
