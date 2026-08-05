@@ -45,3 +45,35 @@ impl SteamRequests {
         self.appids.clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_appids_returns_collected_appids() {
+        let response = SteamWishListResponse {
+            response: WishlistData {
+                items: vec![
+                    WishlistItem {
+                        appid: 1,
+                        priority: 0,
+                        date_added: 100,
+                    },
+                    WishlistItem {
+                        appid: 2,
+                        priority: 1,
+                        date_added: 200,
+                    },
+                ],
+            },
+        };
+
+        let requests = SteamRequests {
+            response,
+            appids: vec![1, 2],
+        };
+
+        assert_eq!(requests.get_appids(), vec![1, 2]);
+    }
+}
