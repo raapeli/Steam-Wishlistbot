@@ -1,4 +1,4 @@
-use poise::serenity_prelude as serenity;
+use poise::serenity_prelude::{self as serenity, Result};
 use std::sync::Arc;
 use std::{env, vec};
 use tokio::sync::Mutex;
@@ -39,12 +39,20 @@ impl PriceType {
 
 async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Result<(), PoError> {
     let mut price_type = initial_price_type;
+    let author_id = ctx.author().id.get();
+    let mut selected_wishlist: Option<u64> = None;
 
     let mut all_prices: Vec<(String, (String, String))> = {
-        let mut h = ctx.data().handler.lock().await;
+        let h = ctx.data().handler.lock().await;
         match price_type {
-            PriceType::Retail => h.get_retail_prices().into_iter().collect(),
-            PriceType::Keyshop => h.get_keyshop_prices().into_iter().collect(),
+            PriceType::Retail => h
+                .get_retail_prices(author_id, selected_wishlist)
+                .into_iter()
+                .collect(),
+            PriceType::Keyshop => h
+                .get_keyshop_prices(author_id, selected_wishlist)
+                .into_iter()
+                .collect(),
         }
     };
     let mut total_items = all_prices.len();
@@ -52,12 +60,16 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
     let mut total_pages = total_items.div_ceil(items_per_page);
     let mut current_page = 0;
 
+    //TODO: Look into this
+    #[allow(clippy::too_many_arguments)]
     async fn make_page_reply(
         page: usize,
         all_prices: &[(String, (String, String))],
         price_type: PriceType,
         items_per_page: usize,
         total_pages: usize,
+        author_id: u64,
+        selected_wishlist: Option<u64>,
         ctx_data: &Data,
     ) -> (serenity::CreateEmbed, Vec<serenity::CreateActionRow>) {
         let total_items = all_prices.len();
@@ -90,6 +102,32 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             "navMen",
             serenity::CreateSelectMenuKind::String { options },
         );
+
+        let mut wishlist_options = vec![
+            serenity::CreateSelectMenuOption::new("All my wishlists", "all_wishlists")
+                .description("Combine every registered steamid")
+                .default_selection(selected_wishlist.is_none()),
+        ];
+
+        let user_wishlists = ctx_data.handler.lock().await.get_users_for(author_id);
+        for (steamid, count) in user_wishlists {
+            wishlist_options.push(
+                serenity::CreateSelectMenuOption::new(
+                    format!("SteamID {steamid} ({count} game(s))"),
+                    format!("user_{steamid}"),
+                )
+                .default_selection(selected_wishlist == Some(steamid)),
+            );
+        }
+
+        let wishlist_menu = serenity::CreateSelectMenu::new(
+            "wishMen",
+            serenity::CreateSelectMenuKind::String {
+                options: wishlist_options,
+            },
+        );
+
+        let wish_bar = serenity::CreateActionRow::SelectMenu(wishlist_menu);
         let sel_bar = serenity::CreateActionRow::SelectMenu(select_menu);
         let embed = serenity::CreateEmbed::new()
             .title(price_type.display_title())
@@ -104,7 +142,7 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
                 ctx_data.handler.lock().await.get_last_refresh(),
             ));
 
-        (embed, vec![nav_buttons, sel_bar])
+        (embed, vec![nav_buttons, sel_bar, wish_bar])
     }
 
     let (embed, components) = make_page_reply(
@@ -113,6 +151,8 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         price_type,
         items_per_page,
         total_pages,
+        author_id,
+        None,
         ctx.data(),
     )
     .await;
@@ -149,21 +189,41 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
                     None
                 };
 
-            if let Some(target_id) = selected_id
-                && let Some(target_variant) = PriceType::all_variants()
-                    .iter()
-                    .find(|x| x.custom_id() == target_id)
+            if press.data.custom_id == "navMen" {
+                if let Some(target_id) = selected_id
+                    && let Some(target_variant) = PriceType::all_variants()
+                        .iter()
+                        .find(|x| x.custom_id() == target_id)
+                {
+                    price_type = *target_variant;
+                    changed_view = true;
+                }
+            } else if press.data.custom_id == "wishMen"
+                && let Some(target_id) = selected_id
             {
-                price_type = *target_variant;
+                if target_id == "all_wishlists" {
+                    selected_wishlist = None;
+                } else if let Some(steam_id) = target_id
+                    .strip_prefix("user_")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    selected_wishlist = Some(steam_id);
+                }
                 changed_view = true;
             }
         }
 
         if changed_view {
-            let mut h = ctx.data().handler.lock().await;
+            let h = ctx.data().handler.lock().await;
             all_prices = match price_type {
-                PriceType::Retail => h.get_retail_prices().into_iter().collect(),
-                PriceType::Keyshop => h.get_keyshop_prices().into_iter().collect(),
+                PriceType::Retail => h
+                    .get_retail_prices(author_id, selected_wishlist)
+                    .into_iter()
+                    .collect(),
+                PriceType::Keyshop => h
+                    .get_keyshop_prices(author_id, selected_wishlist)
+                    .into_iter()
+                    .collect(),
             };
             drop(h);
 
@@ -178,6 +238,8 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             price_type,
             items_per_page,
             total_pages,
+            author_id,
+            selected_wishlist,
             ctx.data(),
         )
         .await;
@@ -200,6 +262,8 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         price_type,
         items_per_page,
         total_pages,
+        author_id,
+        selected_wishlist,
         ctx.data(),
     )
     .await;
@@ -212,6 +276,23 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         )
         .await?;
 
+    Ok(())
+}
+
+#[poise::command(slash_command, prefix_command)]
+async fn register(
+    ctx: Context<'_>,
+    #[description = "SteamID64"] steam_id: u64,
+) -> Result<(), PoError> {
+    ctx.defer().await?;
+    ctx.data()
+        .handler
+        .lock()
+        .await
+        .add_user(ctx.author().id.get(), steam_id)
+        .await?;
+
+    ctx.say(format!("User {steam_id} registered")).await?;
     Ok(())
 }
 
@@ -285,7 +366,7 @@ pub async fn run(handler: Arc<Mutex<GGDealsHandler>>) -> std::result::Result<(),
 
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
-            commands: vec![menu(), retail(), keyshop()],
+            commands: vec![menu(), retail(), keyshop(), register()],
             prefix_options: poise::PrefixFrameworkOptions {
                 prefix: Some(".".into()),
                 edit_tracker: Some(Arc::new(poise::EditTracker::for_timespan(

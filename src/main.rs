@@ -74,14 +74,8 @@ async fn main() -> reqwest::Result<()> {
         .with(fmt::layer())
         .with(EnvFilter::from_default_env())
         .init();
-    let steam = steam::SteamRequests::new().await?;
-    let lol = steam.get_appids();
-    println!("result {:?}", lol);
 
-    let handler = Arc::new(Mutex::new(ggdeals::GGDealsHandler::new(
-        lol,
-        "fi".to_string(),
-    )));
+    let handler = Arc::new(Mutex::new(ggdeals::GGDealsHandler::new("fi".to_string())));
 
     // Spawn services
     tokio::spawn(supervice_service(
@@ -96,7 +90,7 @@ async fn main() -> reqwest::Result<()> {
         handler.clone(),
     ));
 
-    //TODO: Make the cli a service also
+    //TODO: Finish cli service
     loop {
         print!("> ");
         io::stdout().flush().unwrap();
@@ -116,8 +110,6 @@ async fn main() -> reqwest::Result<()> {
             handler.lock().await.update_prices_if_stale().await?;
         } else if trimmed == "print" {
             println!("{:?}", handler.lock().await.get_current_prices());
-        } else if trimmed == "retail" {
-            println!("{:#?}", handler.lock().await.get_retail_prices());
         }
     }
     Ok(())
