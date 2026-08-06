@@ -412,6 +412,7 @@ async fn menu(ctx: Context<'_>) -> Result<(), PoError> {
 }
 
 pub async fn run(handler: Arc<Mutex<GGDealsHandler>>) -> std::result::Result<(), PoError> {
+    //TODO: Move env parsing to main
     let token = env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN not set");
 
     let intents =

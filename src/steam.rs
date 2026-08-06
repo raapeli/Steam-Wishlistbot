@@ -1,10 +1,15 @@
+use std::result::Result;
+
 use serde::Deserialize;
+
+use crate::ggdeals;
 
 #[derive(Deserialize, Debug)]
 struct WishlistItem {
     appid: u32,
-    priority: u32,
-    date_added: u64,
+    /* also returns these but aren't currently needed
+    * priority: u32,
+    date_added: u64, */
 }
 
 #[derive(Deserialize, Debug)]
@@ -17,63 +22,162 @@ struct SteamWishListResponse {
     response: WishlistData,
 }
 
-pub struct SteamRequests {
-    response: SteamWishListResponse,
-    appids: Vec<u32>,
+#[derive(Debug)]
+pub struct SteamClient {
+    client: reqwest::Client,
+    // For mock testing
+    base_url: String,
 }
 
-impl SteamRequests {
-    pub async fn new(steam_id: u64) -> Result<Self, reqwest::Error> {
-        let response = Self::make_request(steam_id).await?;
-        let appids = response.response.items.iter().map(|n| n.appid).collect();
-        Ok(Self { response, appids })
+impl SteamClient {
+    pub fn new(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            base_url: "https://api.steampowered.com".to_string(),
+        }
     }
 
-    async fn make_request(
-        steam_id: u64,
-    ) -> std::result::Result<SteamWishListResponse, reqwest::Error> {
-        reqwest::get(std::format!(
-            "https://api.steampowered.com/IWishlistService/GetWishlist/v1/?steamid={}",
-            steam_id
-        ))
-        .await?
-        .json::<SteamWishListResponse>()
-        .await
+    #[cfg(test)]
+    pub fn with_base_url(client: reqwest::Client, base_url: String) -> Self {
+        Self { client, base_url }
     }
 
-    pub fn get_appids(&self) -> Vec<u32> {
-        self.appids.clone()
+    pub async fn fetch_wishlist(&self, steam_id: u64) -> Result<Vec<u32>, ggdeals::ApiError> {
+        let response: SteamWishListResponse = self
+            .client
+            .get(std::format!(
+                "{}/IWishlistService/GetWishlist/v1/?steamid={}",
+                self.base_url,
+                steam_id
+            ))
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        Ok(response
+            .response
+            .items
+            .into_iter()
+            .map(|x| x.appid)
+            .collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::ggdeals::ApiError;
+
     use super::*;
 
+    fn spawn_mock_server(
+        responder: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let count = request_count.clone();
+        let responder = Arc::new(responder);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let count = count.clone();
+                let responder = Arc::clone(&responder);
+                std::thread::spawn(move || {
+                    let Ok(mut stream) = stream else { return };
+                    count.fetch_add(1, Ordering::SeqCst);
+
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                request.extend_from_slice(&buf[..n]);
+                                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let (status, body) = responder(&request);
+                    let reason = if status == 200 { "OK" } else { "ERROR" };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.shutdown(Shutdown::Both);
+                });
+            }
+        });
+
+        (format!("http://{addr}"), request_count)
+    }
+
+    fn steam_client(base_url: &str) -> SteamClient {
+        SteamClient::with_base_url(reqwest::Client::new(), base_url.to_string())
+    }
+
     #[test]
-    fn get_appids_returns_collected_appids() {
-        let response = SteamWishListResponse {
-            response: WishlistData {
-                items: vec![
-                    WishlistItem {
-                        appid: 1,
-                        priority: 0,
-                        date_added: 100,
-                    },
-                    WishlistItem {
-                        appid: 2,
-                        priority: 1,
-                        date_added: 200,
-                    },
-                ],
-            },
-        };
+    fn wishlist_response_parses() {
+        let json = r#"{
+            "response": {
+                "items": [
+                    {"appid": 1, "priority": 0, "date_added": 100},
+                    {"appid": 2, "priority": 1, "date_added": 200}
+                ]
+            }
+        }"#;
 
-        let requests = SteamRequests {
-            response,
-            appids: vec![1, 2],
-        };
+        let parsed: SteamWishListResponse = serde_json::from_str(json).unwrap();
 
-        assert_eq!(requests.get_appids(), vec![1, 2]);
+        assert_eq!(parsed.response.items.len(), 2);
+        assert_eq!(parsed.response.items[0].appid, 1);
+        assert_eq!(parsed.response.items[1].appid, 2);
+    }
+
+    #[tokio::test]
+    async fn fetch_wishlist_returns_appids() {
+        let (base_url, _) = spawn_mock_server(|_| {
+            (
+                200,
+                r#"{"response":{"items":[{"appid":1,"priority":0,"date_added":100},{"appid":2,"priority":1,"date_added":200}]}}"#
+                    .to_string(),
+            )
+        });
+        let client = steam_client(&base_url);
+
+        let appids = client.fetch_wishlist(123).await.unwrap();
+
+        assert_eq!(appids, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn fetch_wishlist_errors_on_bad_response() {
+        let (base_url, _) = spawn_mock_server(|_| (200, "not json".to_string()));
+        let client = steam_client(&base_url);
+
+        let err = client.fetch_wishlist(123).await.unwrap_err();
+
+        assert!(matches!(err, ApiError::Http(_)));
+    }
+
+    #[tokio::test]
+    async fn fetch_wishlist_errors_on_http_error() {
+        let (base_url, _) = spawn_mock_server(|_| (500, "boom".to_string()));
+        let client = steam_client(&base_url);
+
+        let err = client.fetch_wishlist(123).await.unwrap_err();
+
+        assert!(matches!(err, ApiError::Http(_)));
     }
 }

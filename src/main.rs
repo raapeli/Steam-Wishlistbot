@@ -1,3 +1,4 @@
+use std::env;
 use std::io::{self, Write};
 
 use std::sync::Arc;
@@ -55,7 +56,7 @@ fn run_update_service(
     handler: Arc<Mutex<ggdeals::GGDealsHandler>>,
 ) -> futures::future::BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
     Box::pin(async move {
-        let period = std::time::Duration::from_secs(60 * 60 * 6);
+        let period = std::time::Duration::from_secs(60 * 3);
         let mut timer = tokio::time::interval(period);
 
         loop {
@@ -75,7 +76,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(EnvFilter::from_default_env())
         .init();
 
-    let handler = Arc::new(Mutex::new(ggdeals::GGDealsHandler::new("fi".to_string())));
+    dotenvy::dotenv().expect(".env file not found");
+
+    let client = reqwest::Client::builder().build()?;
+    let gg_token = env::var("GG_TOKEN").expect("env var GG_TOKEN should be set");
+    let handler = Arc::new(Mutex::new(ggdeals::GGDealsHandler::new(
+        client,
+        gg_token,
+        "fi".to_string(),
+    )));
 
     // Spawn services
     tokio::spawn(supervice_service(
