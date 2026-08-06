@@ -1,6 +1,7 @@
 use std::env;
 use std::io::{self, Write};
 
+use std::pin::Pin;
 use std::sync::Arc;
 
 use tracing::info;
@@ -10,12 +11,11 @@ mod discord;
 mod ggdeals;
 mod steam;
 
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 type ServiceFn = fn(
     Arc<ggdeals::GGDealsHandler>,
-) -> futures::future::BoxFuture<
-    'static,
-    Result<(), Box<dyn std::error::Error + Send + Sync>>,
->;
+) -> BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>>;
 
 async fn supervice_service(
     name: &'static str,
@@ -47,13 +47,13 @@ async fn supervice_service(
 
 fn run_discord_bot(
     handler: Arc<ggdeals::GGDealsHandler>,
-) -> futures::future::BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+) -> BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
     Box::pin(discord::run(handler))
 }
 
 fn run_update_service(
     handler: Arc<ggdeals::GGDealsHandler>,
-) -> futures::future::BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
+) -> BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
     Box::pin(async move {
         let period = std::time::Duration::from_secs(60 * 3);
         let mut timer = tokio::time::interval(period);
