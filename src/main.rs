@@ -2,7 +2,6 @@ use std::env;
 use std::io::{self, Write};
 
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 use tracing::info;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
@@ -12,7 +11,7 @@ mod ggdeals;
 mod steam;
 
 type ServiceFn = fn(
-    Arc<Mutex<ggdeals::GGDealsHandler>>,
+    Arc<ggdeals::GGDealsHandler>,
 ) -> futures::future::BoxFuture<
     'static,
     Result<(), Box<dyn std::error::Error + Send + Sync>>,
@@ -21,7 +20,7 @@ type ServiceFn = fn(
 async fn supervice_service(
     name: &'static str,
     service_fn: ServiceFn,
-    handler: Arc<Mutex<ggdeals::GGDealsHandler>>,
+    handler: Arc<ggdeals::GGDealsHandler>,
 ) {
     let mut delay = std::time::Duration::from_secs(1);
     info!("Starting service {name}...");
@@ -47,13 +46,13 @@ async fn supervice_service(
 }
 
 fn run_discord_bot(
-    handler: Arc<Mutex<ggdeals::GGDealsHandler>>,
+    handler: Arc<ggdeals::GGDealsHandler>,
 ) -> futures::future::BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
     Box::pin(discord::run(handler))
 }
 
 fn run_update_service(
-    handler: Arc<Mutex<ggdeals::GGDealsHandler>>,
+    handler: Arc<ggdeals::GGDealsHandler>,
 ) -> futures::future::BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
     Box::pin(async move {
         let period = std::time::Duration::from_secs(60 * 3);
@@ -62,8 +61,7 @@ fn run_update_service(
         loop {
             timer.tick().await;
             {
-                let mut h = handler.lock().await;
-                h.update_prices_if_stale().await?;
+                handler.update_prices_if_stale().await?;
             }
         }
     })
@@ -80,11 +78,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = reqwest::Client::builder().build()?;
     let gg_token = env::var("GG_TOKEN").expect("env var GG_TOKEN should be set");
-    let handler = Arc::new(Mutex::new(ggdeals::GGDealsHandler::new(
+    let handler = Arc::new(ggdeals::GGDealsHandler::new(
         client,
         gg_token,
         "fi".to_string(),
-    )));
+    ));
 
     // Spawn services
     tokio::spawn(supervice_service(
@@ -116,9 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("bye");
             break;
         } else if trimmed == "fetch" {
-            handler.lock().await.update_prices_if_stale().await?;
-        } else if trimmed == "print" {
-            println!("{:?}", handler.lock().await.get_current_prices());
+            handler.update_prices_if_stale().await?;
         }
     }
     Ok(())

@@ -1,12 +1,11 @@
 use poise::serenity_prelude as serenity;
 use std::sync::Arc;
 use std::{env, vec};
-use tokio::sync::Mutex;
 
 use crate::ggdeals::GGDealsHandler;
 
 struct Data {
-    handler: Arc<Mutex<GGDealsHandler>>,
+    handler: Arc<GGDealsHandler>,
 }
 type PoError = Box<dyn std::error::Error + Send + Sync>;
 type Context<'a> = poise::Context<'a, Data, PoError>;
@@ -43,13 +42,16 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
     let mut selected_wishlist: Option<u64> = None;
 
     let mut all_prices: Vec<(String, (String, String))> = {
-        let h = ctx.data().handler.lock().await;
         match price_type {
-            PriceType::Retail => h
+            PriceType::Retail => ctx
+                .data()
+                .handler
                 .get_retail_prices(author_id, selected_wishlist)
                 .into_iter()
                 .collect(),
-            PriceType::Keyshop => h
+            PriceType::Keyshop => ctx
+                .data()
+                .handler
                 .get_keyshop_prices(author_id, selected_wishlist)
                 .into_iter()
                 .collect(),
@@ -109,7 +111,7 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
                 .default_selection(selected_wishlist.is_none()),
         ];
 
-        let user_wishlists = ctx_data.handler.lock().await.get_users_for(author_id);
+        let user_wishlists = ctx_data.handler.get_users_for(author_id);
         for (steamid, count) in user_wishlists {
             wishlist_options.push(
                 serenity::CreateSelectMenuOption::new(
@@ -139,7 +141,7 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             )
             .footer(serenity::CreateEmbedFooter::new("GGDealsHandler bot"))
             .timestamp(serenity::Timestamp::from(
-                ctx_data.handler.lock().await.get_last_refresh(),
+                ctx_data.handler.get_last_refresh(),
             ));
 
         (embed, vec![nav_buttons, sel_bar, wish_bar])
@@ -214,18 +216,20 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         }
 
         if changed_view {
-            let h = ctx.data().handler.lock().await;
             all_prices = match price_type {
-                PriceType::Retail => h
+                PriceType::Retail => ctx
+                    .data()
+                    .handler
                     .get_retail_prices(author_id, selected_wishlist)
                     .into_iter()
                     .collect(),
-                PriceType::Keyshop => h
+                PriceType::Keyshop => ctx
+                    .data()
+                    .handler
                     .get_keyshop_prices(author_id, selected_wishlist)
                     .into_iter()
                     .collect(),
             };
-            drop(h);
 
             total_items = all_prices.len();
             total_pages = total_items.div_ceil(items_per_page);
@@ -320,8 +324,6 @@ async fn addwishlist(
     ctx.defer().await?;
     ctx.data()
         .handler
-        .lock()
-        .await
         .add_user(ctx.author().id.get(), steam_id)
         .await?;
 
@@ -338,8 +340,6 @@ async fn rmwishlist(
     ctx.defer().await?;
     ctx.data()
         .handler
-        .lock()
-        .await
         .remove_user(ctx.author().id.get(), steam_id);
 
     ctx.reply(format!("User {steam_id} untracked")).await?;
@@ -411,7 +411,7 @@ async fn menu(ctx: Context<'_>) -> Result<(), PoError> {
     Ok(())
 }
 
-pub async fn run(handler: Arc<Mutex<GGDealsHandler>>) -> std::result::Result<(), PoError> {
+pub async fn run(handler: Arc<GGDealsHandler>) -> std::result::Result<(), PoError> {
     //TODO: Move env parsing to main
     let token = env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN not set");
 
