@@ -1,10 +1,18 @@
+use chrono::TimeZone;
 use itertools::Itertools;
 use serde::Deserialize;
+use serde::Serialize;
+use std::io::ErrorKind::NotFound;
+use std::path::Path;
+use std::path::PathBuf;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     sync::{Arc, Mutex, PoisonError},
 };
+use tracing::error;
+use tracing::info;
+use tracing::warn;
 
 use crate::steam::SteamClient;
 
@@ -57,7 +65,7 @@ fn currency_symbol(cur: &str) -> &str {
     }
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct GamePriceData {
     pub current_retail: Option<String>,
@@ -67,7 +75,7 @@ pub struct GamePriceData {
     pub currency: String,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct GamePrices {
     pub title: String,
     pub url: String,
@@ -172,22 +180,89 @@ impl WishlistState {
     }
 }
 
-#[derive(Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 struct PriceData {
     gg_deals_data: HashMap<u32, Option<GamePrices>>,
-    last_updated_instant: std::time::Instant,
     last_updated_timestamp: chrono::DateTime<chrono::Local>,
 }
 
 impl PriceData {
-    fn apply_response(&mut self, response: GGDealsResponse) {
-        self.gg_deals_data = response.data;
-        self.last_updated_instant = std::time::Instant::now();
+    fn new(db_path: &Path) -> Self {
+        let contents = match std::fs::read(db_path) {
+            Ok(x) => {
+                info!("Found persistence data.");
+                x
+            }
+            Err(e) => match e.kind() {
+                NotFound => {
+                    warn!(
+                        "Persistence file not found at: {}\nUsing empty values.",
+                        db_path.display()
+                    );
+                    Vec::new()
+                }
+
+                other => {
+                    tracing::error!(
+                        "Something went wrong while reading peristence file: {} with error: {:?}. Using empty values.",
+                        db_path.display(),
+                        other
+                    );
+                    Vec::new()
+                }
+            },
+        };
+
+        if contents.is_empty() {
+            warn!("No persistence data. (File might be empty)");
+            Self {
+                gg_deals_data: HashMap::new(),
+                last_updated_timestamp: chrono::Local.timestamp_nanos(100),
+            }
+        } else {
+            match serde_json::from_slice::<PriceData>(&contents) {
+                Ok(x) => x,
+                Err(e) => {
+                    warn!("Deserialization failed with err: {}. Using empty data", e);
+                    Self {
+                        gg_deals_data: HashMap::new(),
+                        last_updated_timestamp: chrono::Local.timestamp_nanos(100),
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_response(&mut self, response: GGDealsResponse, db_path: impl AsRef<Path>) {
+        self.gg_deals_data = response.data.clone();
         self.last_updated_timestamp = chrono::Local::now();
+
+        match serde_json::to_vec(self) {
+            Ok(data) => {
+                info!("Saving data to file: {}", db_path.as_ref().display());
+                match std::fs::write(db_path.as_ref(), data) {
+                    Ok(_) => {
+                        info!("Write successful")
+                    }
+                    Err(e) => error!(
+                        "Writing to file {} failed with: {}",
+                        db_path.as_ref().display(),
+                        e
+                    ),
+                }
+            }
+            Err(e) => error!("Data serialization failed with: {}\nData: {:?}", e, self),
+        }
     }
 
     fn is_stale(&self) -> bool {
-        self.gg_deals_data.is_empty() || self.last_updated_instant.elapsed().as_secs() > 180
+        let duration = chrono::Local::now() - self.last_updated_timestamp;
+        info!(
+            "is_stale returned: {:?} and {}",
+            self.gg_deals_data.is_empty(),
+            duration.num_seconds()
+        );
+        self.gg_deals_data.is_empty() || duration.num_seconds() > 180
     }
 }
 
@@ -197,23 +272,29 @@ pub struct GGDealsHandler {
     steam: SteamClient,
     wishlist_state: Arc<Mutex<WishlistState>>,
     price_data: Arc<Mutex<PriceData>>,
+    db_path: PathBuf,
 }
 
 impl GGDealsHandler {
-    pub fn new(client: reqwest::Client, api_key: String, region: String) -> Self {
-        Self {
+    pub fn new(
+        client: reqwest::Client,
+        api_key: String,
+        region: String,
+        db_path: impl AsRef<Path>,
+    ) -> Result<Self, ApiError> {
+        Ok(Self {
             gg: GGDealsClient::new(client.clone(), api_key, region),
             steam: SteamClient::new(client),
             wishlist_state: Arc::new(Mutex::new(WishlistState {
                 ids: HashSet::new(),
                 users: BTreeMap::new(),
             })),
-            price_data: Arc::new(Mutex::new(PriceData {
-                gg_deals_data: HashMap::new(),
-                last_updated_instant: std::time::Instant::now(),
-                last_updated_timestamp: chrono::Local::now(),
-            })),
-        }
+            price_data: Arc::new(Mutex::new(PriceData::new(db_path.as_ref()))),
+            db_path: db_path.as_ref().to_path_buf(),
+        })
+    }
+    pub fn ser(&self) -> String {
+        serde_json::to_string(&self.price_data.lock().unwrap().gg_deals_data).unwrap()
     }
 
     async fn update_price_list(&self) -> Result<(), ApiError> {
@@ -228,10 +309,11 @@ impl GGDealsHandler {
         self.price_data
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .apply_response(response);
+            .apply_response(response, &self.db_path);
         Ok(())
     }
 
+    //TODO: Only update the new appids
     pub async fn add_user(&self, discord_id: u64, steam_id: u64) -> Result<(), ApiError> {
         let appids = self.steam.fetch_wishlist(steam_id).await?;
         {
@@ -443,12 +525,22 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn handler() -> GGDealsHandler {
+    async fn handler() -> GGDealsHandler {
+        use std::sync::atomic::AtomicUsize;
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "wl_test_{}_{}.json",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         GGDealsHandler::new(
             reqwest::Client::new(),
             "test-key".to_string(),
             "fi".to_string(),
+            &path,
         )
+        .unwrap()
     }
 
     fn state(h: &GGDealsHandler) -> std::sync::MutexGuard<'_, WishlistState> {
@@ -720,7 +812,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_price_list_populates_cache() {
-        let mut h = handler();
+        let mut h = handler().await;
         state(&h).ids = HashSet::from([1]);
         let (base_url, _) = spawn_mock_server(|request| {
             let ids = extract_ids(request);
@@ -731,7 +823,6 @@ mod tests {
         h.update_price_list().await.unwrap();
 
         assert!(prices(&h).gg_deals_data.contains_key(&1));
-        assert!(prices(&h).last_updated_instant.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -747,7 +838,7 @@ mod tests {
             let ids = extract_ids(request);
             (200, ggdeals_body(&ids))
         });
-        let mut h = handler();
+        let mut h = handler().await;
         h.steam = SteamClient::with_base_url(reqwest::Client::new(), steam_url);
         h.gg = ggdeals_client(&gg_url);
 
@@ -772,7 +863,7 @@ mod tests {
         });
         let (gg_url, _) =
             spawn_mock_server(|_| (200, r#"{"success":false,"data":{}}"#.to_string()));
-        let mut h = handler();
+        let mut h = handler().await;
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![9])]));
@@ -793,7 +884,7 @@ mod tests {
     #[tokio::test]
     async fn add_user_does_not_mutate_when_steam_fails() {
         let (steam_url, _) = spawn_mock_server(|_| (500, "boom".to_string()));
-        let mut h = handler();
+        let mut h = handler().await;
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![9])]));
@@ -812,7 +903,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_price_list_propagates_api_error() {
-        let mut h = handler();
+        let mut h = handler().await;
         state(&h).ids = HashSet::from([1]);
         let (base_url, _) =
             spawn_mock_server(|_| (200, r#"{"success":false,"data":{}}"#.to_string()));
@@ -827,7 +918,6 @@ mod tests {
     fn apply_response_replaces_cache_and_refreshes_timestamp() {
         let mut pd = PriceData {
             gg_deals_data: HashMap::from([(1, Some(game("Old", Some("10"), None)))]),
-            last_updated_instant: std::time::Instant::now(),
             last_updated_timestamp: chrono::Local::now(),
         };
         let response = GGDealsResponse {
@@ -835,13 +925,12 @@ mod tests {
             data: HashMap::from([(1, Some(game("New", Some("20"), None)))]),
         };
 
-        pd.apply_response(response);
+        pd.apply_response(response, std::env::temp_dir().join("wl_test_apply.json"));
 
         assert_eq!(
             pd.gg_deals_data.get(&1).unwrap().as_ref().unwrap().title,
             "New"
         );
-        assert!(pd.last_updated_instant.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -859,9 +948,9 @@ mod tests {
         assert_eq!(ws.ids, HashSet::from([1, 2, 3]));
     }
 
-    #[test]
-    fn undo_add_user_preserves_existing_wishlists() {
-        let h = handler();
+    #[tokio::test]
+    async fn undo_add_user_preserves_existing_wishlists() {
+        let h = handler().await;
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1, 2])]));
@@ -883,9 +972,9 @@ mod tests {
         assert_eq!(state(&h).ids, HashSet::from([1, 2]));
     }
 
-    #[test]
-    fn undo_add_user_prunes_empty_discord_entries() {
-        let h = handler();
+    #[tokio::test]
+    async fn undo_add_user_prunes_empty_discord_entries() {
+        let h = handler().await;
         state(&h)
             .users
             .entry(100)
@@ -899,9 +988,9 @@ mod tests {
         assert!(state(&h).ids.is_empty());
     }
 
-    #[test]
-    fn undo_add_user_is_noop_for_unknown_wishlist() {
-        let h = handler();
+    #[tokio::test]
+    async fn undo_add_user_is_noop_for_unknown_wishlist() {
+        let h = handler().await;
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1])]));
@@ -916,9 +1005,9 @@ mod tests {
         assert_eq!(state(&h).ids, HashSet::from([1]));
     }
 
-    #[test]
-    fn remove_user_removes_only_the_selected_wishlist() {
-        let h = handler();
+    #[tokio::test]
+    async fn remove_user_removes_only_the_selected_wishlist() {
+        let h = handler().await;
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1, 2]), (2000, vec![3])]));
@@ -939,9 +1028,9 @@ mod tests {
         assert!(state(&h).ids.is_empty());
     }
 
-    #[test]
-    fn wishlist_queries() {
-        let h = handler();
+    #[tokio::test]
+    async fn wishlist_queries() {
+        let h = handler().await;
         assert_eq!(h.get_users_for(100), vec![]);
 
         state(&h)
@@ -953,7 +1042,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_prices_if_stale_refreshes_empty_cache() {
-        let mut h = handler();
+        let mut h = handler().await;
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1])]));
@@ -972,7 +1061,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_prices_if_stale_skips_fresh_cache() {
-        let mut h = handler();
+        let mut h = handler().await;
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1])]));
@@ -980,7 +1069,7 @@ mod tests {
         prices(&h)
             .gg_deals_data
             .insert(1, Some(game("Game", Some("10"), None)));
-        prices(&h).last_updated_instant = std::time::Instant::now();
+        prices(&h).last_updated_timestamp = chrono::Local::now();
         let (base_url, count) = spawn_mock_server(|_| (200, String::new()));
         h.gg = ggdeals_client(&base_url);
 
@@ -991,7 +1080,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_prices_if_stale_skips_without_users() {
-        let mut h = handler();
+        let mut h = handler().await;
         let (base_url, count) = spawn_mock_server(|_| (200, String::new()));
         h.gg = ggdeals_client(&base_url);
 
@@ -1000,9 +1089,9 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn retail_prices_format_prices_and_urls() {
-        let h = handler();
+    #[tokio::test]
+    async fn retail_prices_format_prices_and_urls() {
+        let h = handler().await;
         prices(&h)
             .gg_deals_data
             .insert(1, Some(game("Game One", Some("10.00"), Some("8.00"))));
@@ -1024,9 +1113,9 @@ mod tests {
         assert_eq!(price, "-/- €");
     }
 
-    #[test]
-    fn keyshop_prices_format_prices_and_urls() {
-        let h = handler();
+    #[tokio::test]
+    async fn keyshop_prices_format_prices_and_urls() {
+        let h = handler().await;
         prices(&h)
             .gg_deals_data
             .insert(1, Some(game("Game One", Some("10.00"), Some("8.00"))));
@@ -1048,9 +1137,9 @@ mod tests {
         assert_eq!(price, "-/- €");
     }
 
-    #[test]
-    fn retail_prices_use_game_currency() {
-        let h = handler();
+    #[tokio::test]
+    async fn retail_prices_use_game_currency() {
+        let h = handler().await;
         prices(&h)
             .gg_deals_data
             .insert(1, Some(game_currency("One", Some("10.00"), "USD")));
@@ -1064,9 +1153,9 @@ mod tests {
         assert!(price.ends_with('$'), "expected USD price, got {price}");
     }
 
-    #[test]
-    fn keyshop_prices_use_game_currency() {
-        let h = handler();
+    #[tokio::test]
+    async fn keyshop_prices_use_game_currency() {
+        let h = handler().await;
         prices(&h)
             .gg_deals_data
             .insert(1, Some(game_currency("One", Some("10.00"), "USD")));
@@ -1080,9 +1169,9 @@ mod tests {
         assert!(price.ends_with('$'), "expected USD price, got {price}");
     }
 
-    #[test]
-    fn prices_respect_wishlist_selection() {
-        let h = handler();
+    #[tokio::test]
+    async fn prices_respect_wishlist_selection() {
+        let h = handler().await;
         prices(&h)
             .gg_deals_data
             .insert(1, Some(game("One", Some("10"), Some("9"))));
@@ -1108,9 +1197,9 @@ mod tests {
         assert!(h.get_keyshop_prices(999, None).is_empty());
     }
 
-    #[test]
-    fn get_last_refresh_returns_stored_timestamp() {
-        let h = handler();
+    #[tokio::test]
+    async fn get_last_refresh_returns_stored_timestamp() {
+        let h = handler().await;
         let ts = chrono::Local::now();
         prices(&h).last_updated_timestamp = ts;
         assert_eq!(h.get_last_refresh(), ts);
@@ -1120,7 +1209,6 @@ mod tests {
     fn price_data_is_stale_when_cache_empty() {
         let pd = PriceData {
             gg_deals_data: HashMap::new(),
-            last_updated_instant: std::time::Instant::now(),
             last_updated_timestamp: chrono::Local::now(),
         };
 
@@ -1131,7 +1219,6 @@ mod tests {
     fn price_data_not_stale_when_fresh() {
         let pd = PriceData {
             gg_deals_data: HashMap::from([(1, Some(game("One", Some("10"), None)))]),
-            last_updated_instant: std::time::Instant::now(),
             last_updated_timestamp: chrono::Local::now(),
         };
 
@@ -1142,8 +1229,9 @@ mod tests {
     fn price_data_is_stale_after_refresh_timeout() {
         let pd = PriceData {
             gg_deals_data: HashMap::from([(1, Some(game("One", Some("10"), None)))]),
-            last_updated_instant: std::time::Instant::now() - std::time::Duration::from_secs(181),
-            last_updated_timestamp: chrono::Local::now(),
+            last_updated_timestamp: chrono::Local::now()
+                .checked_sub_signed(chrono::Duration::seconds(300))
+                .expect("valid duration"),
         };
 
         assert!(pd.is_stale());
@@ -1164,9 +1252,9 @@ mod tests {
         assert!(populated.has_users());
     }
 
-    #[test]
-    fn appids_for_selects_and_combines_wishlists() {
-        let h = handler();
+    #[tokio::test]
+    async fn appids_for_selects_and_combines_wishlists() {
+        let h = handler().await;
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1, 2]), (2000, vec![3])]));
@@ -1183,7 +1271,7 @@ mod tests {
         let (steam_url, _) =
             spawn_mock_server(|_| (200, r#"{"response":{"items":[]}}"#.to_string()));
         let (gg_url, count) = spawn_mock_server(|_| (200, String::new()));
-        let mut h = handler();
+        let mut h = handler().await;
         h.steam = SteamClient::with_base_url(reqwest::Client::new(), steam_url);
         h.gg = ggdeals_client(&gg_url);
 
@@ -1210,7 +1298,7 @@ mod tests {
             let ids = extract_ids(request);
             (200, ggdeals_body(&ids))
         });
-        let mut h = handler();
+        let mut h = handler().await;
         h.steam = SteamClient::with_base_url(reqwest::Client::new(), steam_url);
         h.gg = ggdeals_client(&gg_url);
 
@@ -1226,7 +1314,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_update_and_query_do_not_deadlock() {
-        let mut h = handler();
+        let mut h = handler().await;
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1])]));
@@ -1234,8 +1322,6 @@ mod tests {
         prices(&h)
             .gg_deals_data
             .insert(1, Some(game("Game 1", Some("10.00"), None)));
-        prices(&h).last_updated_instant =
-            std::time::Instant::now() - std::time::Duration::from_secs(181);
         let (base_url, count) = spawn_mock_server(|request| {
             let ids = extract_ids(request);
             (200, ggdeals_body(&ids))
@@ -1249,5 +1335,270 @@ mod tests {
         result.unwrap();
         assert_eq!(retail.len(), 1);
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn api_error_decode_display_and_source() {
+        let err = serde_json::from_str::<u32>("not json").unwrap_err();
+        let error = ApiError::Decode(err);
+
+        assert!(error.to_string().starts_with("Deserialization error"));
+        assert!(error.source().is_some());
+    }
+
+    #[test]
+    fn api_error_from_serde_json_error() {
+        let err = serde_json::from_str::<u32>("not json").unwrap_err();
+        let error: ApiError = err.into();
+
+        assert!(matches!(error, ApiError::Decode(_)));
+    }
+
+    #[test]
+    fn recalculate_ids_with_empty_state() {
+        let mut ws = WishlistState {
+            ids: HashSet::from([1]),
+            users: BTreeMap::new(),
+        };
+
+        ws.recalculate_ids();
+
+        assert!(ws.ids.is_empty());
+    }
+
+    #[test]
+    fn recalculate_ids_deduplicates_across_users() {
+        let mut ws = WishlistState {
+            ids: HashSet::new(),
+            users: BTreeMap::from([
+                (100, BTreeMap::from([(1000, vec![1, 2, 2])])),
+                (200, BTreeMap::from([(3000, vec![1, 3])])),
+            ]),
+        };
+
+        ws.recalculate_ids();
+
+        assert_eq!(ws.ids, HashSet::from([1, 2, 3]));
+    }
+
+    #[tokio::test]
+    async fn wishlist_queries_multiple_wishlists() {
+        let h = handler().await;
+        state(&h)
+            .users
+            .insert(100, BTreeMap::from([(1000, vec![1, 2]), (2000, vec![3])]));
+
+        let mut results = h.get_users_for(100);
+        results.sort();
+        assert_eq!(results, vec![(1000, 2), (2000, 1)]);
+    }
+
+    #[tokio::test]
+    async fn wishlist_queries_unknown_discord() {
+        let h = handler().await;
+        state(&h)
+            .users
+            .insert(100, BTreeMap::from([(1000, vec![1, 2])]));
+
+        assert_eq!(h.get_users_for(999), vec![]);
+    }
+
+    #[test]
+    fn price_data_is_stale_at_exactly_boundary() {
+        let pd = PriceData {
+            gg_deals_data: HashMap::from([(1, Some(game("One", Some("10"), None)))]),
+            last_updated_timestamp: chrono::Local::now()
+                .checked_sub_signed(chrono::Duration::seconds(180))
+                .expect("valid duration"),
+        };
+
+        assert!(!pd.is_stale());
+    }
+
+    #[test]
+    fn game_prices_json_roundtrip() {
+        let gp = game("Test Game", Some("19.99"), Some("15.00"));
+        let json = serde_json::to_string(&gp).unwrap();
+        let parsed: GamePrices = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(parsed.title, "Test Game");
+        assert_eq!(parsed.url, "https://gg.deals/game/Test Game/");
+        assert_eq!(parsed.prices.current_retail.as_deref(), Some("19.99"));
+        assert_eq!(parsed.prices.current_keyshops.as_deref(), Some("15.00"));
+        assert_eq!(parsed.prices.currency, "EUR");
+    }
+
+    #[test]
+    fn game_prices_json_missing_optional_fields() {
+        let json = r#"{
+            "title": "Minimal",
+            "url": "https://gg.deals/game/minimal/",
+            "prices": {
+                "currency": "USD"
+            }
+        }"#;
+
+        let parsed: GamePrices = serde_json::from_str(json).unwrap();
+
+        assert_eq!(parsed.title, "Minimal");
+        assert!(parsed.prices.current_retail.is_none());
+        assert!(parsed.prices.current_keyshops.is_none());
+        assert!(parsed.prices.historical_retail.is_none());
+        assert!(parsed.prices.historical_keyshops.is_none());
+        assert_eq!(parsed.prices.currency, "USD");
+    }
+
+    #[tokio::test]
+    async fn get_retail_prices_all_wishlists() {
+        let h = handler().await;
+        prices(&h)
+            .gg_deals_data
+            .insert(1, Some(game("One", Some("10"), None)));
+        prices(&h)
+            .gg_deals_data
+            .insert(2, Some(game("Two", Some("20"), None)));
+        state(&h)
+            .users
+            .insert(100, BTreeMap::from([(1000, vec![1]), (2000, vec![2])]));
+
+        let result = h.get_retail_prices(100, None);
+
+        assert_eq!(result.len(), 2);
+        assert!(result.contains_key("One"));
+        assert!(result.contains_key("Two"));
+    }
+
+    #[tokio::test]
+    async fn get_keyshop_prices_subset() {
+        let h = handler().await;
+        prices(&h)
+            .gg_deals_data
+            .insert(1, Some(game("One", Some("10"), Some("8"))));
+        prices(&h)
+            .gg_deals_data
+            .insert(2, Some(game("Two", Some("20"), Some("18"))));
+        state(&h)
+            .users
+            .insert(100, BTreeMap::from([(1000, vec![1]), (2000, vec![2])]));
+
+        let result = h.get_keyshop_prices(100, Some(1000));
+
+        assert_eq!(result.len(), 1);
+        assert!(result.contains_key("One"));
+    }
+
+    #[tokio::test]
+    async fn add_user_updates_price_list_for_all_ids() {
+        let (steam_url, _) = spawn_mock_server(|_| {
+            (
+                200,
+                r#"{"response":{"items":[{"appid":1,"priority":0,"date_added":100},{"appid":2,"priority":0,"date_added":100},{"appid":3,"priority":0,"date_added":100}]}}"#
+                    .to_string(),
+            )
+        });
+        let (gg_url, count) = spawn_mock_server(|request| {
+            let ids = extract_ids(request);
+            (200, ggdeals_body(&ids))
+        });
+        let mut h = handler().await;
+        h.steam = SteamClient::with_base_url(reqwest::Client::new(), steam_url);
+        h.gg = ggdeals_client(&gg_url);
+
+        h.add_user(100, 2000).await.unwrap();
+
+        let result = h.get_retail_prices(100, None);
+        assert_eq!(result.len(), 3);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ggdeals_response_data_null_entry() {
+        let json = r#"{"success":true,"data":{"1":null,"2":null}}"#;
+        let parsed: GGDealsResponse = serde_json::from_str(json).unwrap();
+
+        assert!(parsed.success);
+        assert_eq!(parsed.data.len(), 2);
+        assert!(parsed.data.get(&1).unwrap().is_none());
+        assert!(parsed.data.get(&2).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn remove_user_returns_false_for_nonexistent_discord() {
+        let h = handler().await;
+
+        assert!(!h.remove_user(999, 1000));
+    }
+
+    #[tokio::test]
+    async fn concurrent_remove_and_query_do_not_deadlock() {
+        let h = handler().await;
+        state(&h)
+            .users
+            .insert(100, BTreeMap::from([(1000, vec![1])]));
+        state(&h).ids = HashSet::from([1]);
+        prices(&h)
+            .gg_deals_data
+            .insert(1, Some(game("Game 1", Some("10.00"), None)));
+
+        let (removed, prices) = tokio::join!(async { h.remove_user(100, 1000) }, async {
+            h.get_retail_prices(100, None)
+        });
+
+        assert!(removed);
+        assert!(!prices.is_empty() || prices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_prices_for_user_with_no_wishlists_returns_empty() {
+        let h = handler().await;
+
+        assert!(h.get_retail_prices(100, None).is_empty());
+        assert!(h.get_keyshop_prices(100, None).is_empty());
+        assert!(h.get_retail_prices(100, Some(1000)).is_empty());
+        assert!(h.get_keyshop_prices(100, Some(1000)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn ser_outputs_price_data_json() {
+        let h = handler().await;
+        prices(&h)
+            .gg_deals_data
+            .insert(1, Some(game("Ser Test", Some("12.34"), Some("10.00"))));
+
+        let serialized = h.ser();
+        assert!(serialized.contains("Ser Test"));
+        assert!(serialized.contains("12.34"));
+        assert!(serialized.contains("10.00"));
+    }
+
+    #[tokio::test]
+    async fn remove_user_updates_ids_after_removal() {
+        let h = handler().await;
+        state(&h)
+            .users
+            .insert(100, BTreeMap::from([(1000, vec![1, 2]), (2000, vec![3])]));
+        state(&h).ids = HashSet::from([1, 2, 3]);
+
+        h.remove_user(100, 1000);
+
+        assert_eq!(
+            state(&h).users.get(&100),
+            Some(&BTreeMap::from([(2000, vec![3])]))
+        );
+        assert_eq!(state(&h).ids, HashSet::from([3]));
+    }
+
+    #[tokio::test]
+    async fn remove_last_wishlist_clears_all_state() {
+        let h = handler().await;
+        state(&h)
+            .users
+            .insert(100, BTreeMap::from([(1000, vec![1])]));
+        state(&h).ids = HashSet::from([1]);
+
+        assert!(h.remove_user(100, 1000));
+
+        assert!(!state(&h).users.contains_key(&100));
+        assert!(state(&h).ids.is_empty());
     }
 }

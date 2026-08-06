@@ -454,3 +454,38 @@ pub async fn run(handler: Arc<GGDealsHandler>) -> std::result::Result<(), PoErro
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn price_type_display_title() {
+        assert_eq!(PriceType::Retail.display_title(), "Retail prices");
+        assert_eq!(PriceType::Keyshop.display_title(), "Keyshop prices");
+    }
+
+    #[test]
+    fn price_type_custom_id() {
+        assert_eq!(PriceType::Retail.custom_id(), "view_retail");
+        assert_eq!(PriceType::Keyshop.custom_id(), "view_keyshop");
+    }
+
+    #[test]
+    fn price_type_all_variants_contains_both() {
+        let variants = PriceType::all_variants();
+        assert_eq!(variants.len(), 2);
+        assert!(variants.contains(&PriceType::Retail));
+        assert!(variants.contains(&PriceType::Keyshop));
+    }
+
+    #[test]
+    fn price_type_custom_id_matches_itself_via_find() {
+        for variant in PriceType::all_variants() {
+            let found = PriceType::all_variants()
+                .iter()
+                .find(|x| x.custom_id() == variant.custom_id());
+            assert_eq!(found, Some(variant));
+        }
+    }
+}
