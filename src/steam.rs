@@ -43,7 +43,7 @@ impl SteamClient {
     }
 
     pub async fn fetch_wishlist(&self, steam_id: u64) -> Result<Vec<u32>, ggdeals::ApiError> {
-        let response: SteamWishListResponse = self
+        let bytes = self
             .client
             .get(std::format!(
                 "{}/IWishlistService/GetWishlist/v1/?steamid={}",
@@ -52,8 +52,10 @@ impl SteamClient {
             ))
             .send()
             .await?
-            .json()
+            .error_for_status()?
+            .bytes()
             .await?;
+        let response: SteamWishListResponse = serde_json::from_slice(&bytes)?;
 
         Ok(response
             .response
@@ -168,7 +170,7 @@ mod tests {
 
         let err = client.fetch_wishlist(123).await.unwrap_err();
 
-        assert!(matches!(err, ApiError::Http(_)));
+        assert!(matches!(err, ApiError::Decode(_)));
     }
 
     #[tokio::test]

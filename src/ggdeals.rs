@@ -12,13 +12,15 @@ use crate::steam::SteamClient;
 pub enum ApiError {
     UnsuccesfulResponse,
     Http(reqwest::Error),
+    Decode(serde_json::Error),
 }
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ApiError::UnsuccesfulResponse => write!(f, "Unsuccesfull response from gg.deals"),
-            ApiError::Http(e) => write!(f, "HTTP error {e}"),
+            ApiError::Http(e) => write!(f, "HTTP error: {e}"),
+            ApiError::Decode(e) => write!(f, "Deserialization error: {e}"),
         }
     }
 }
@@ -27,6 +29,7 @@ impl std::error::Error for ApiError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ApiError::Http(e) => Some(e),
+            ApiError::Decode(e) => Some(e),
             _ => None,
         }
     }
@@ -35,6 +38,12 @@ impl std::error::Error for ApiError {
 impl From<reqwest::Error> for ApiError {
     fn from(err: reqwest::Error) -> Self {
         ApiError::Http(err)
+    }
+}
+
+impl From<serde_json::Error> for ApiError {
+    fn from(err: serde_json::Error) -> Self {
+        ApiError::Decode(err)
     }
 }
 
@@ -112,7 +121,7 @@ impl GGDealsClient {
 
         // Process the ids in chunks due to api limits
         for chunk in all_ids.chunks(CHUNK_SIZE) {
-            let response: GGDealsResponse = self
+            let bytes = self
                 .client
                 .get(format!(
                     "{}/v1/prices/by-steam-app-id/?key={}&ids={}&region={}",
@@ -123,9 +132,10 @@ impl GGDealsClient {
                 ))
                 .send()
                 .await?
-                .json()
+                .error_for_status()?
+                .bytes()
                 .await?;
-
+            let response: GGDealsResponse = serde_json::from_slice(&bytes)?;
             if !response.success {
                 return Err(ApiError::UnsuccesfulResponse);
             }
@@ -688,7 +698,7 @@ mod tests {
 
         let err = client.fetch_prices(&[1]).await.unwrap_err();
 
-        assert!(matches!(err, ApiError::Http(_)));
+        assert!(matches!(err, ApiError::Decode(_)));
     }
 
     #[tokio::test]
