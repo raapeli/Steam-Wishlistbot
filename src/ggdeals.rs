@@ -89,8 +89,16 @@ pub struct GGDealsResponse {
 }
 
 const CHUNK_SIZE: usize = 100;
+const RETRY_FALLBACK_SECS: u64 = 60;
 
 #[derive(Debug)]
+struct PricesResult {
+    data: GGDealsResponse,
+    remaining: Vec<u32>,
+    retry_after: Option<std::time::Duration>,
+}
+
+#[derive(Debug, Clone)]
 pub struct GGDealsClient {
     client: reqwest::Client,
     //For test mocking
@@ -124,35 +132,99 @@ impl GGDealsClient {
         }
     }
 
-    pub async fn fetch_prices(&self, all_ids: &[u32]) -> Result<GGDealsResponse, ApiError> {
-        let mut data = HashMap::new();
+    fn retry_after(header: &reqwest::header::HeaderMap) -> std::time::Duration {
+        let now = chrono::Local::now().timestamp() as u64;
 
-        // Process the ids in chunks due to api limits
-        for chunk in all_ids.chunks(CHUNK_SIZE) {
-            let bytes = self
+        let reset = header
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        let secs = match reset {
+            Some(ts) => ts - now,
+            None => RETRY_FALLBACK_SECS,
+        };
+
+        std::time::Duration::from_secs(secs)
+    }
+
+    /// Fetches prices for all ids, honouring the API's per-request rate limit.
+    /// If a rate limit is hit, returns partial data and the not-yet-fetched
+    /// ids so the caller can continue in the background.
+    async fn fetch_prices(&self, all_ids: &[u32]) -> Result<PricesResult, ApiError> {
+        let mut data = HashMap::new();
+        let mut remaining_limit = 100;
+        let mut retry_after = None;
+
+        let mut pos = 0;
+        while pos < all_ids.len() {
+            let chunk = &all_ids[pos..(pos + CHUNK_SIZE).min(all_ids.len())];
+            if remaining_limit == 0 {
+                warn!("Rate limit reached. Continuing in the background");
+                return Ok(PricesResult {
+                    data: GGDealsResponse {
+                        success: true,
+                        data,
+                    },
+                    remaining: all_ids[pos..].to_vec(),
+                    retry_after,
+                });
+            }
+            let cur = if remaining_limit > chunk.len() {
+                chunk
+            } else {
+                &chunk[0..remaining_limit]
+            };
+            let response = self
                 .client
                 .get(format!(
                     "{}/v1/prices/by-steam-app-id/?key={}&ids={}&region={}",
                     self.base_url,
                     self.api_key,
-                    chunk.iter().join(","),
+                    cur.iter().join(","),
                     self.region
                 ))
                 .send()
-                .await?
-                .error_for_status()?
-                .bytes()
                 .await?;
-            let response: GGDealsResponse = serde_json::from_slice(&bytes)?;
-            if !response.success {
-                return Err(ApiError::UnsuccesfulResponse);
+
+            remaining_limit = response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|x| x.to_str().ok())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_default();
+            info!("Remaining limit: {}", remaining_limit);
+
+            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Ok(PricesResult {
+                    data: GGDealsResponse {
+                        success: true,
+                        data,
+                    },
+                    remaining: all_ids[pos..].to_vec(),
+                    retry_after: Some(Self::retry_after(response.headers())),
+                });
+            } else if response.status().is_success() {
+                retry_after = Some(Self::retry_after(response.headers()));
+                let bytes = response.bytes().await?;
+                let response: GGDealsResponse = serde_json::from_slice(&bytes)?;
+                if !response.success {
+                    return Err(ApiError::UnsuccesfulResponse);
+                }
+                data.extend(response.data);
+            } else {
+                response.error_for_status()?;
             }
-            data.extend(response.data);
+            pos += cur.len();
         }
 
-        Ok(GGDealsResponse {
-            success: true,
-            data,
+        Ok(PricesResult {
+            data: GGDealsResponse {
+                success: true,
+                data,
+            },
+            remaining: vec![],
+            retry_after: None,
         })
     }
 }
@@ -237,6 +309,10 @@ impl PriceData {
         self.gg_deals_data = response.data.clone();
         self.last_updated_timestamp = chrono::Local::now();
 
+        self.persist(db_path);
+    }
+
+    fn persist(&self, db_path: impl AsRef<Path>) {
         match serde_json::to_vec(self) {
             Ok(data) => {
                 info!("Saving data to file: {}", db_path.as_ref().display());
@@ -272,6 +348,9 @@ pub struct GGDealsHandler {
     steam: SteamClient,
     wishlist_state: Arc<Mutex<WishlistState>>,
     price_data: Arc<Mutex<PriceData>>,
+    // Serializes all gg.deals fetches so the shared rate-limit budget is
+    // only ever consumed by one caller at a time.
+    fetch_lock: Arc<tokio::sync::Mutex<()>>,
     db_path: PathBuf,
 }
 
@@ -290,6 +369,7 @@ impl GGDealsHandler {
                 users: BTreeMap::new(),
             })),
             price_data: Arc::new(Mutex::new(PriceData::new(db_path.as_ref()))),
+            fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
             db_path: db_path.as_ref().to_path_buf(),
         })
     }
@@ -297,7 +377,50 @@ impl GGDealsHandler {
         serde_json::to_string(&self.price_data.lock().unwrap().gg_deals_data).unwrap()
     }
 
+    async fn fetch_remaining(
+        gg: GGDealsClient,
+        mut pending: Vec<u32>,
+        price_data: Arc<Mutex<PriceData>>,
+        db_path: impl AsRef<Path>,
+    ) -> Result<(), ApiError> {
+        while !pending.is_empty() {
+            let result = gg.fetch_prices(&pending).await?;
+
+            {
+                let mut pd = price_data.lock().unwrap_or_else(PoisonError::into_inner);
+                pd.gg_deals_data.extend(result.data.data);
+                pd.last_updated_timestamp = chrono::Local::now();
+                pd.persist(&db_path);
+            }
+
+            pending = result.remaining;
+            if pending.is_empty() {
+                break;
+            };
+            if let Some(delay) = result.retry_after {
+                info!(
+                    "Trying fetch again in: {:?} seconds. Being rate limited",
+                    delay.as_secs()
+                );
+                tokio::time::sleep(delay).await;
+            } else {
+                warn!("No retry_after given. Stopping background fetch");
+                break;
+            }
+        }
+        Ok(())
+    }
+
     async fn update_price_list(&self) -> Result<(), ApiError> {
+        let lock = self.fetch_lock.clone();
+        let guard = lock.lock_owned().await;
+        self.update_price_list_locked(guard).await
+    }
+
+    async fn update_price_list_locked(
+        &self,
+        _guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), ApiError> {
         let ids: Vec<u32> = {
             let state = self
                 .wishlist_state
@@ -305,25 +428,51 @@ impl GGDealsHandler {
                 .unwrap_or_else(PoisonError::into_inner);
             state.ids.iter().copied().collect()
         };
-        let response = self.gg.fetch_prices(&ids).await?;
+        let result = self.gg.fetch_prices(&ids).await?;
         self.price_data
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .apply_response(response, &self.db_path);
+            .apply_response(result.data, &self.db_path);
+        if !result.remaining.is_empty() {
+            info!(
+                "Rate limited. Fetching {} ids in the background",
+                result.remaining.len()
+            );
+            let lock = self.fetch_lock.clone();
+            let gg = self.gg.clone();
+            let price_data = self.price_data.clone();
+            let db_path = self.db_path.clone();
+            let remaining = result.remaining;
+            let delay = result.retry_after.unwrap_or_default();
+            tokio::spawn(async move {
+                let _guard = lock.lock_owned().await;
+                info!(
+                    "Trying fetch again in: {:?} seconds. Being rate limited",
+                    delay.as_secs()
+                );
+                tokio::time::sleep(delay).await;
+
+                if let Err(e) = Self::fetch_remaining(gg, remaining, price_data, db_path).await {
+                    warn!("Background price fetch failed: {e}");
+                }
+            });
+        }
         Ok(())
     }
 
-    //TODO: Only update the new appids
     pub async fn add_user(&self, discord_id: u64, steam_id: u64) -> Result<(), ApiError> {
         let appids = self.steam.fetch_wishlist(steam_id).await?;
-        {
-            let mut state = self
-                .wishlist_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.ids.extend(appids.iter().cloned());
-        }
+        self.track_appids(discord_id, steam_id, appids).await
+    }
 
+    /// Tracks an explicit set of appids for a user, skipping the Steam fetch,
+    /// and refreshes prices.
+    pub async fn track_appids(
+        &self,
+        discord_id: u64,
+        steam_id: u64,
+        appids: Vec<u32>,
+    ) -> Result<(), ApiError> {
         {
             let mut state = self
                 .wishlist_state
@@ -334,6 +483,7 @@ impl GGDealsHandler {
                 .entry(discord_id)
                 .or_default()
                 .insert(steam_id, appids);
+            state.recalculate_ids();
         }
         match self.update_price_list().await {
             Ok(_) => Ok(()),
@@ -364,10 +514,6 @@ impl GGDealsHandler {
         }
     }
 
-    // pub fn get_wishlists(&self, discord_id: u64) -> Option<BTreeMap<u64, Vec<u32>>> {
-    //     self.users.get(&discord_id).cloned()
-    // }
-
     pub fn get_users_for(&self, discord_id: u64) -> Vec<(u64, usize)> {
         let s = self
             .wishlist_state
@@ -393,7 +539,11 @@ impl GGDealsHandler {
             .unwrap_or_else(PoisonError::into_inner)
             .has_users();
         if stale && has_users {
-            self.update_price_list().await?; // no lock held here
+            let lock = self.fetch_lock.clone();
+            match lock.try_lock_owned() {
+                Ok(guard) => self.update_price_list_locked(guard).await?,
+                Err(_) => warn!("Skipping stale refresh: a fetch is already in progress"),
+            }
         }
         Ok(())
     }
@@ -616,9 +766,15 @@ mod tests {
                     let request = String::from_utf8_lossy(&request).into_owned();
                     let (status, body) = responder(&request);
                     let reason = if status == 200 { "OK" } else { "ERROR" };
+                    let reset = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                        + 30;
                     let response = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nx-ratelimit-remaining: {remaining}\r\nx-ratelimit-reset: {reset}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                        remaining = 1000
                     );
                     let _ = stream.write_all(response.as_bytes());
                     let _ = stream.shutdown(Shutdown::Both);
@@ -756,10 +912,11 @@ mod tests {
 
         let result = client.fetch_prices(&[1, 2, 3]).await.unwrap();
 
-        assert!(result.success);
-        assert_eq!(result.data.len(), 3);
-        assert!(result.data.contains_key(&1));
-        assert!(result.data.contains_key(&3));
+        assert!(result.data.success);
+        assert_eq!(result.data.data.len(), 3);
+        assert!(result.data.data.contains_key(&1));
+        assert!(result.data.data.contains_key(&3));
+        assert!(result.remaining.is_empty());
     }
 
     #[tokio::test]
@@ -805,9 +962,63 @@ mod tests {
         let result = client.fetch_prices(&ids).await.unwrap();
 
         assert_eq!(count.load(Ordering::SeqCst), 3);
-        assert_eq!(result.data.len(), 250);
-        assert!(result.data.contains_key(&0));
-        assert!(result.data.contains_key(&249));
+        assert_eq!(result.data.data.len(), 250);
+        assert!(result.data.data.contains_key(&0));
+        assert!(result.data.data.contains_key(&249));
+        assert!(result.remaining.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_prices_returns_remaining_and_retry_after_on_429() {
+        let (base_url, _) = spawn_mock_server(|_| (429, String::new()));
+        let client = ggdeals_client(&base_url);
+
+        let result = client.fetch_prices(&[1, 2, 3]).await.unwrap();
+
+        assert!(result.data.success);
+        assert!(result.data.data.is_empty());
+        assert_eq!(result.remaining, vec![1, 2, 3]);
+        assert!(result.retry_after.is_some());
+    }
+
+    #[tokio::test]
+    async fn fetch_prices_returns_remaining_suffix_after_late_429() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let (base_url, request_count) = spawn_mock_server(move |request| {
+            let n = calls2.fetch_add(1, Ordering::SeqCst);
+            let ids = extract_ids(request);
+            if n == 0 {
+                (200, ggdeals_body(&ids))
+            } else {
+                (429, String::new())
+            }
+        });
+        let client = ggdeals_client(&base_url);
+        let ids: Vec<u32> = (0..101).collect();
+
+        let result = client.fetch_prices(&ids).await.unwrap();
+
+        assert_eq!(request_count.load(Ordering::SeqCst), 2);
+        assert_eq!(result.data.data.len(), 100);
+        assert_eq!(result.remaining, vec![100]);
+        assert!(result.retry_after.is_some());
+    }
+
+    #[test]
+    fn retry_after_falls_back_when_header_missing() {
+        let headers = reqwest::header::HeaderMap::new();
+        let delay = GGDealsClient::retry_after(&headers);
+        assert_eq!(delay, std::time::Duration::from_secs(RETRY_FALLBACK_SECS));
+    }
+
+    #[test]
+    fn retry_after_uses_reset_epoch_header() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let now = chrono::Local::now().timestamp() as u64;
+        headers.insert("x-ratelimit-reset", (now + 30).to_string().parse().unwrap());
+        let delay = GGDealsClient::retry_after(&headers);
+        assert_eq!(delay, std::time::Duration::from_secs(30));
     }
 
     #[tokio::test]
@@ -912,6 +1123,27 @@ mod tests {
         let err = h.update_price_list().await.unwrap_err();
 
         assert!(matches!(err, ApiError::UnsuccesfulResponse));
+    }
+
+    #[tokio::test]
+    async fn fetch_remaining_accumulates_all_ids() {
+        let h = handler().await;
+        let (base_url, _) = spawn_mock_server(|request| {
+            let ids = extract_ids(request);
+            (200, ggdeals_body(&ids))
+        });
+
+        GGDealsHandler::fetch_remaining(
+            ggdeals_client(&base_url),
+            vec![1, 2, 3],
+            h.price_data.clone(),
+            &h.db_path,
+        )
+        .await
+        .unwrap();
+
+        assert!(prices(&h).gg_deals_data.contains_key(&1));
+        assert!(prices(&h).gg_deals_data.contains_key(&3));
     }
 
     #[test]
@@ -1057,6 +1289,55 @@ mod tests {
 
         assert!(prices(&h).gg_deals_data.contains_key(&1));
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn update_prices_if_stale_skips_when_fetch_in_flight() {
+        let mut h = handler().await;
+        state(&h)
+            .users
+            .insert(100, BTreeMap::from([(1000, vec![1])]));
+        state(&h).ids = HashSet::from([1]);
+        let (base_url, count) = spawn_mock_server(|request| {
+            let ids = extract_ids(request);
+            (200, ggdeals_body(&ids))
+        });
+        h.gg = ggdeals_client(&base_url);
+        let _guard = h.fetch_lock.clone().lock_owned().await;
+
+        h.update_prices_if_stale().await.unwrap();
+
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_updates_are_serialized() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let (in2, max2) = (in_flight.clone(), max_in_flight.clone());
+        let (base_url, _) = spawn_mock_server(move |request| {
+            let cur = in2.fetch_add(1, Ordering::SeqCst) + 1;
+            max2.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            in2.fetch_sub(1, Ordering::SeqCst);
+            let ids = extract_ids(request);
+            (200, ggdeals_body(&ids))
+        });
+        let mut h = handler().await;
+        state(&h).ids = HashSet::from([1, 2, 3]);
+        h.gg = ggdeals_client(&base_url);
+
+        let (a, b) = tokio::join!(h.update_price_list(), h.update_price_list());
+
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "fetch paths should never run concurrently"
+        );
+        assert!(prices(&h).gg_deals_data.contains_key(&1));
+        assert!(prices(&h).gg_deals_data.contains_key(&3));
     }
 
     #[tokio::test]
@@ -1283,6 +1564,48 @@ mod tests {
         );
         assert!(state(&h).ids.is_empty());
         assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn track_appids_registers_user_and_fetches_prices() {
+        let (gg_url, count) = spawn_mock_server(|request| {
+            let ids = extract_ids(request);
+            (200, ggdeals_body(&ids))
+        });
+        let mut h = handler().await;
+        h.gg = ggdeals_client(&gg_url);
+
+        h.track_appids(100, 2000, vec![1, 2, 3]).await.unwrap();
+
+        assert_eq!(
+            state(&h).users.get(&100).and_then(|w| w.get(&2000)),
+            Some(&vec![1, 2, 3])
+        );
+        assert_eq!(state(&h).ids, HashSet::from([1, 2, 3]));
+        assert!(prices(&h).gg_deals_data.contains_key(&1));
+        assert!(prices(&h).gg_deals_data.contains_key(&3));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn track_appids_rolls_back_when_price_fetch_fails() {
+        let (gg_url, _) =
+            spawn_mock_server(|_| (200, r#"{"success":false,"data":{}}"#.to_string()));
+        let mut h = handler().await;
+        state(&h)
+            .users
+            .insert(100, BTreeMap::from([(1000, vec![9])]));
+        state(&h).ids = HashSet::from([9]);
+        h.gg = ggdeals_client(&gg_url);
+
+        let err = h.track_appids(100, 2000, vec![1]).await.unwrap_err();
+
+        assert!(matches!(err, ApiError::UnsuccesfulResponse));
+        assert_eq!(
+            state(&h).users.get(&100),
+            Some(&BTreeMap::from([(1000, vec![9])]))
+        );
+        assert_eq!(state(&h).ids, HashSet::from([9]));
     }
 
     #[tokio::test]

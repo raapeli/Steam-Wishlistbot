@@ -130,6 +130,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 run_discord_bot,
                 handler.clone(),
             ));
+        } else if trimmed == "overflow" {
+            handler.track_appids(1, 1, (1000..3000).collect()).await?;
         }
     }
     Ok(())
