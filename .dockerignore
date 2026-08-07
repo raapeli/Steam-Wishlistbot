@@ -1,0 +1,16 @@
+# Version control
+.git
+.gitignore
+
+# Dependencies & build outputs
+target/
+node_modules/
+dist/
+
+# Environment files and logs
+.env
+*.log
+
+# Documentation
+*.md
+docs/

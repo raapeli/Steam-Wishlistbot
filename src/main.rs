@@ -102,6 +102,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         handler.clone(),
     ));
 
+    tokio::spawn(supervice_service(
+        "Discord bot",
+        run_discord_bot,
+        handler.clone(),
+    ));
+
     //TODO: Finish cli service
     loop {
         print!("> ");
@@ -124,12 +130,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             handler.update_prices_if_stale().await?;
         } else if trimmed == "print" {
             println!("{}", handler.ser());
-        } else if trimmed == "d" {
-            tokio::spawn(supervice_service(
-                "Discord bot",
-                run_discord_bot,
-                handler.clone(),
-            ));
         }
     }
     Ok(())
