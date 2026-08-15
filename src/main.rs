@@ -76,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
 
-    dotenvy::dotenv().expect(".env file not found");
+    dotenvy::dotenv().ok();
 
     let client = reqwest::Client::builder().build()?;
     let gg_token = env::var("GG_TOKEN").expect("env var GG_TOKEN should be set");
