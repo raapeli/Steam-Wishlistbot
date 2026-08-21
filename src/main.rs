@@ -12,6 +12,9 @@ mod discord;
 mod ggdeals;
 mod steam;
 
+#[cfg(test)]
+mod test_support;
+
 const DEFAULT_DB_PATH: &str = "./test.json";
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
