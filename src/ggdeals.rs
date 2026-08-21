@@ -159,22 +159,10 @@ impl GGDealsClient {
 
 #[derive(Debug)]
 struct WishlistState {
-    ids: HashSet<u32>,
     users: BTreeMap<u64 /* Discord ID*/, BTreeMap<u64 /* steam ID */, Vec<u32>>>,
 }
 
 impl WishlistState {
-    //TODO: Doesn't scale very well
-    fn recalculate_ids(&mut self) {
-        self.ids = self
-            .users
-            .values()
-            .flat_map(|x| x.values())
-            .flatten()
-            .copied()
-            .collect();
-    }
-
     fn has_users(&self) -> bool {
         !self.users.is_empty()
     }
@@ -287,7 +275,6 @@ impl GGDealsHandler {
             gg: GGDealsClient::new(client.clone(), api_key, region),
             steam: SteamClient::new(client),
             wishlist_state: Arc::new(Mutex::new(WishlistState {
-                ids: HashSet::new(),
                 users: BTreeMap::new(),
             })),
             price_data: Arc::new(Mutex::new(PriceData::new(db_path.as_ref()))),
@@ -304,7 +291,14 @@ impl GGDealsHandler {
                 .wishlist_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            state.ids.iter().copied().collect()
+            state
+                .users
+                .values()
+                .flat_map(|x| x.values())
+                .flat_map(|x| x.iter().copied())
+                .collect::<HashSet<u32>>()
+                .into_iter()
+                .collect()
         };
         let response = self.gg.fetch_prices(&ids).await?;
         self.price_data
@@ -317,14 +311,6 @@ impl GGDealsHandler {
     //TODO: Only update the new appids
     pub async fn add_user(&self, discord_id: u64, steam_id: u64) -> Result<(), ApiError> {
         let appids = self.steam.fetch_wishlist(steam_id).await?;
-        {
-            let mut state = self
-                .wishlist_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.ids.extend(appids.iter().cloned());
-        }
-
         {
             let mut state = self
                 .wishlist_state
@@ -358,7 +344,6 @@ impl GGDealsHandler {
             if wishlists.is_empty() {
                 s.users.remove(&discord_id);
             }
-            s.recalculate_ids();
             true
         } else {
             false
@@ -528,22 +513,35 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    async fn handler() -> GGDealsHandler {
-        use std::sync::atomic::AtomicUsize;
+    fn temp_db_path() -> PathBuf {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!(
+        std::env::temp_dir().join(format!(
             "wl_test_{}_{}.json",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        ))
+    }
+
+    async fn handler() -> GGDealsHandler {
         GGDealsHandler::new(
             reqwest::Client::new(),
             "test-key".to_string(),
             "fi".to_string(),
-            &path,
+            temp_db_path(),
         )
         .unwrap()
+    }
+
+    /// Appids currently tracked, derived from the users map
+    /// (the state no longer keeps a separate id set).
+    fn tracked_ids(h: &GGDealsHandler) -> HashSet<u32> {
+        state(h)
+            .users
+            .values()
+            .flat_map(|w| w.values())
+            .flatten()
+            .copied()
+            .collect()
     }
 
     fn state(h: &GGDealsHandler) -> std::sync::MutexGuard<'_, WishlistState> {
@@ -816,7 +814,9 @@ mod tests {
     #[tokio::test]
     async fn update_price_list_populates_cache() {
         let mut h = handler().await;
-        state(&h).ids = HashSet::from([1]);
+        state(&h)
+            .users
+            .insert(100, BTreeMap::from([(1000, vec![1])]));
         let (base_url, _) = spawn_mock_server(|request| {
             let ids = extract_ids(request);
             (200, ggdeals_body(&ids))
@@ -851,7 +851,7 @@ mod tests {
             state(&h).users.get(&100).and_then(|w| w.get(&2000)),
             Some(&vec![1, 2])
         );
-        assert_eq!(state(&h).ids, HashSet::from([1, 2]));
+        assert_eq!(tracked_ids(&h), HashSet::from([1, 2]));
         assert!(prices(&h).gg_deals_data.contains_key(&1));
         assert!(prices(&h).gg_deals_data.contains_key(&2));
     }
@@ -870,7 +870,6 @@ mod tests {
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![9])]));
-        state(&h).ids = HashSet::from([9]);
         h.steam = SteamClient::with_base_url(reqwest::Client::new(), steam_url);
         h.gg = ggdeals_client(&gg_url);
 
@@ -881,7 +880,7 @@ mod tests {
             state(&h).users.get(&100),
             Some(&BTreeMap::from([(1000, vec![9])]))
         );
-        assert_eq!(state(&h).ids, HashSet::from([9]));
+        assert_eq!(tracked_ids(&h), HashSet::from([9]));
     }
 
     #[tokio::test]
@@ -891,7 +890,6 @@ mod tests {
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![9])]));
-        state(&h).ids = HashSet::from([9]);
         h.steam = SteamClient::with_base_url(reqwest::Client::new(), steam_url);
 
         let err = h.add_user(100, 2000).await.unwrap_err();
@@ -901,13 +899,15 @@ mod tests {
             state(&h).users.get(&100),
             Some(&BTreeMap::from([(1000, vec![9])]))
         );
-        assert_eq!(state(&h).ids, HashSet::from([9]));
+        assert_eq!(tracked_ids(&h), HashSet::from([9]));
     }
 
     #[tokio::test]
     async fn update_price_list_propagates_api_error() {
         let mut h = handler().await;
-        state(&h).ids = HashSet::from([1]);
+        state(&h)
+            .users
+            .insert(100, BTreeMap::from([(1000, vec![1])]));
         let (base_url, _) =
             spawn_mock_server(|_| (200, r#"{"success":false,"data":{}}"#.to_string()));
         h.gg = ggdeals_client(&base_url);
@@ -939,35 +939,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn recalculate_ids_collects_every_tracked_appid() {
-        let mut ws = WishlistState {
-            ids: HashSet::from([999]),
-            users: BTreeMap::from([
-                (100, BTreeMap::from([(1000, vec![1, 2])])),
-                (200, BTreeMap::from([(3000, vec![3]), (4000, vec![1])])),
-            ]),
-        };
+    #[tokio::test]
+    async fn tracked_ids_collect_and_deduplicate_appids() {
+        let h = handler().await;
+        state(&h).users = BTreeMap::from([
+            (100, BTreeMap::from([(1000, vec![1, 2, 2])])),
+            (200, BTreeMap::from([(3000, vec![3]), (4000, vec![1])])),
+        ]);
 
-        ws.recalculate_ids();
-
-        assert_eq!(ws.ids, HashSet::from([1, 2, 3]));
+        assert_eq!(tracked_ids(&h), HashSet::from([1, 2, 3]));
     }
 
     #[tokio::test]
-    async fn undo_add_user_preserves_existing_wishlists() {
+    async fn remove_user_preserves_existing_wishlists() {
         let h = handler().await;
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1, 2])]));
-        state(&h).ids = HashSet::from([1, 2]);
 
         state(&h)
             .users
             .entry(100)
             .or_default()
             .insert(2000, vec![3]);
-        state(&h).ids.insert(3);
 
         h.remove_user(100, 2000);
 
@@ -975,32 +969,30 @@ mod tests {
             state(&h).users.get(&100),
             Some(&BTreeMap::from([(1000, vec![1, 2])]))
         );
-        assert_eq!(state(&h).ids, HashSet::from([1, 2]));
+        assert_eq!(tracked_ids(&h), HashSet::from([1, 2]));
     }
 
     #[tokio::test]
-    async fn undo_add_user_prunes_empty_discord_entries() {
+    async fn remove_user_prunes_empty_discord_entries() {
         let h = handler().await;
         state(&h)
             .users
             .entry(100)
             .or_default()
             .insert(2000, vec![3]);
-        state(&h).ids.insert(3);
 
         h.remove_user(100, 2000);
 
         assert!(!state(&h).users.contains_key(&100));
-        assert!(state(&h).ids.is_empty());
+        assert!(tracked_ids(&h).is_empty());
     }
 
     #[tokio::test]
-    async fn undo_add_user_is_noop_for_unknown_wishlist() {
+    async fn remove_user_is_noop_for_unknown_wishlist() {
         let h = handler().await;
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1])]));
-        state(&h).ids = HashSet::from([1]);
 
         h.remove_user(100, 9999);
 
@@ -1008,7 +1000,7 @@ mod tests {
             state(&h).users.get(&100),
             Some(&BTreeMap::from([(1000, vec![1])]))
         );
-        assert_eq!(state(&h).ids, HashSet::from([1]));
+        assert_eq!(tracked_ids(&h), HashSet::from([1]));
     }
 
     #[tokio::test]
@@ -1017,21 +1009,20 @@ mod tests {
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1, 2]), (2000, vec![3])]));
-        state(&h).ids = HashSet::from([1, 2, 3]);
 
         assert!(h.remove_user(100, 1000));
         assert_eq!(
             state(&h).users.get(&100),
             Some(&BTreeMap::from([(2000, vec![3])]))
         );
-        assert_eq!(state(&h).ids, HashSet::from([3]));
+        assert_eq!(tracked_ids(&h), HashSet::from([3]));
 
         assert!(!h.remove_user(100, 1000));
         assert!(!h.remove_user(999, 9999));
 
         assert!(h.remove_user(100, 2000));
         assert!(!state(&h).users.contains_key(&100));
-        assert!(state(&h).ids.is_empty());
+        assert!(tracked_ids(&h).is_empty());
     }
 
     #[tokio::test]
@@ -1052,7 +1043,6 @@ mod tests {
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1])]));
-        state(&h).ids = HashSet::from([1]);
         let (base_url, count) = spawn_mock_server(|request| {
             let ids = extract_ids(request);
             (200, ggdeals_body(&ids))
@@ -1071,7 +1061,6 @@ mod tests {
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1])]));
-        state(&h).ids = HashSet::from([1]);
         prices(&h)
             .gg_deals_data
             .insert(1, Some(game("Game", Some("10"), None)));
@@ -1246,13 +1235,11 @@ mod tests {
     #[test]
     fn wishlist_state_has_users_reflects_user_count() {
         let empty = WishlistState {
-            ids: HashSet::new(),
             users: BTreeMap::new(),
         };
         assert!(!empty.has_users());
 
         let populated = WishlistState {
-            ids: HashSet::from([1]),
             users: BTreeMap::from([(100, BTreeMap::from([(1000, vec![1])]))]),
         };
         assert!(populated.has_users());
@@ -1287,7 +1274,7 @@ mod tests {
             state(&h).users.get(&100).and_then(|w| w.get(&2000)),
             Some(&vec![])
         );
-        assert!(state(&h).ids.is_empty());
+        assert!(tracked_ids(&h).is_empty());
         assert_eq!(count.load(Ordering::SeqCst), 0);
     }
 
@@ -1315,7 +1302,7 @@ mod tests {
 
         assert!(state(&h).users.contains_key(&100));
         assert!(state(&h).users.contains_key(&200));
-        assert_eq!(state(&h).ids, HashSet::from([1, 2]));
+        assert_eq!(tracked_ids(&h), HashSet::from([1, 2]));
     }
 
     #[tokio::test]
@@ -1324,7 +1311,6 @@ mod tests {
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1])]));
-        state(&h).ids = HashSet::from([1]);
         prices(&h)
             .gg_deals_data
             .insert(1, Some(game("Game 1", Some("10.00"), None)));
@@ -1358,33 +1344,6 @@ mod tests {
         let error: ApiError = err.into();
 
         assert!(matches!(error, ApiError::Decode(_)));
-    }
-
-    #[test]
-    fn recalculate_ids_with_empty_state() {
-        let mut ws = WishlistState {
-            ids: HashSet::from([1]),
-            users: BTreeMap::new(),
-        };
-
-        ws.recalculate_ids();
-
-        assert!(ws.ids.is_empty());
-    }
-
-    #[test]
-    fn recalculate_ids_deduplicates_across_users() {
-        let mut ws = WishlistState {
-            ids: HashSet::new(),
-            users: BTreeMap::from([
-                (100, BTreeMap::from([(1000, vec![1, 2, 2])])),
-                (200, BTreeMap::from([(3000, vec![1, 3])])),
-            ]),
-        };
-
-        ws.recalculate_ids();
-
-        assert_eq!(ws.ids, HashSet::from([1, 2, 3]));
     }
 
     #[tokio::test]
@@ -1541,7 +1500,6 @@ mod tests {
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1])]));
-        state(&h).ids = HashSet::from([1]);
         prices(&h)
             .gg_deals_data
             .insert(1, Some(game("Game 1", Some("10.00"), None)));
@@ -1578,12 +1536,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_user_updates_ids_after_removal() {
+    async fn remove_user_updates_tracked_ids_after_removal() {
         let h = handler().await;
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1, 2]), (2000, vec![3])]));
-        state(&h).ids = HashSet::from([1, 2, 3]);
 
         h.remove_user(100, 1000);
 
@@ -1591,7 +1548,7 @@ mod tests {
             state(&h).users.get(&100),
             Some(&BTreeMap::from([(2000, vec![3])]))
         );
-        assert_eq!(state(&h).ids, HashSet::from([3]));
+        assert_eq!(tracked_ids(&h), HashSet::from([3]));
     }
 
     #[tokio::test]
@@ -1600,11 +1557,10 @@ mod tests {
         state(&h)
             .users
             .insert(100, BTreeMap::from([(1000, vec![1])]));
-        state(&h).ids = HashSet::from([1]);
 
         assert!(h.remove_user(100, 1000));
 
         assert!(!state(&h).users.contains_key(&100));
-        assert!(state(&h).ids.is_empty());
+        assert!(tracked_ids(&h).is_empty());
     }
 }
