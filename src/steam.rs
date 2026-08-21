@@ -12,12 +12,13 @@ struct WishlistItem {
     date_added: u64, */
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
 struct WishlistData {
     items: Vec<WishlistItem>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Default)]
 struct SteamWishListResponse {
     response: WishlistData,
 }
@@ -183,5 +184,43 @@ mod tests {
         let err = client.fetch_wishlist(123).await.unwrap_err();
 
         assert!(matches!(err, ApiError::Http(_)));
+    }
+
+    #[tokio::test]
+    async fn fetch_wishlist_empty_items_returns_empty_vec() {
+        let (base_url, _) =
+            spawn_mock_server(|_| (200, r#"{"response":{"items":[]}}"#.to_string()));
+        let client = steam_client(&base_url);
+
+        let appids = client.fetch_wishlist(123).await.unwrap();
+
+        assert!(appids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_wishlist_sends_steamid_query_param() {
+        let (base_url, _) = spawn_mock_server(|request| {
+            if request.contains("steamid=76561198800149689") {
+                (200, r#"{"response":{"items":[]}}"#.to_string())
+            } else {
+                (400, String::new())
+            }
+        });
+        let client = steam_client(&base_url);
+
+        client.fetch_wishlist(76561198800149689).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bug_fetch_wishlist_missing_items_returns_empty_vec() {
+        let (base_url, _) = spawn_mock_server(|_| (200, r#"{"response":{}}"#.to_string()));
+        let client = steam_client(&base_url);
+
+        let appids = client.fetch_wishlist(123).await.unwrap();
+
+        assert!(
+            appids.is_empty(),
+            "missing `items` should be treated as an empty wishlist"
+        );
     }
 }
