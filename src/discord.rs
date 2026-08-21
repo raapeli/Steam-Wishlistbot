@@ -8,8 +8,21 @@ use crate::ggdeals::GGDealsHandler;
 struct Data {
     handler: Arc<GGDealsHandler>,
 }
+
+struct PageState<'a> {
+    page: usize,
+    all_prices: &'a [PriceEntry],
+    price_type: PriceType,
+    total_pages: usize,
+    author_id: u64,
+    selected_wishlist: Option<u64>,
+    ctx_data: &'a Data,
+}
+
 type PoError = Box<dyn std::error::Error + Send + Sync>;
 type Context<'a> = poise::Context<'a, Data, PoError>;
+
+const ITEMS_PER_PAGE: usize = 21;
 
 async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Result<(), PoError> {
     let mut price_type = initial_price_type;
@@ -21,36 +34,26 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             .handler
             .get_prices_by_discord_id(author_id, selected_wishlist, price_type);
     let mut total_items = all_prices.len();
-    let items_per_page = 21;
-    let mut total_pages = total_items.div_ceil(items_per_page);
+    let mut total_pages = total_items.div_ceil(ITEMS_PER_PAGE);
     let mut current_page = 0;
 
-    //TODO: Look into this
-    #[allow(clippy::too_many_arguments)]
     async fn make_page_reply(
-        page: usize,
-        all_prices: &[PriceEntry],
-        price_type: PriceType,
-        items_per_page: usize,
-        total_pages: usize,
-        author_id: u64,
-        selected_wishlist: Option<u64>,
-        ctx_data: &Data,
+        state: PageState<'_>,
     ) -> (serenity::CreateEmbed, Vec<serenity::CreateActionRow>) {
-        let total_items = all_prices.len();
-        let start = page * items_per_page;
-        let end = std::cmp::min(start + items_per_page, total_items);
-        let page_items = &all_prices[start..end];
+        let total_items = state.all_prices.len();
+        let start = state.page * ITEMS_PER_PAGE;
+        let end = std::cmp::min(start + ITEMS_PER_PAGE, total_items);
+        let page_items = &state.all_prices[start..end];
 
         let prev_btn = serenity::CreateButton::new("prev_btn")
             .label("prev")
             .style(serenity::ButtonStyle::Secondary)
-            .disabled(page == 0);
+            .disabled(state.page == 0);
 
         let next_btn = serenity::CreateButton::new("next_btn")
             .label("next")
             .style(serenity::ButtonStyle::Secondary)
-            .disabled(page >= total_pages.saturating_sub(1));
+            .disabled(state.page >= state.total_pages.saturating_sub(1));
 
         let nav_buttons = serenity::CreateActionRow::Buttons(vec![prev_btn, next_btn]);
 
@@ -59,7 +62,7 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             .map(|variant| {
                 serenity::CreateSelectMenuOption::new(variant.display_title(), variant.custom_id())
                     .description(format!("View prices from {}", variant.display_title()))
-                    .default_selection(*variant == price_type)
+                    .default_selection(*variant == state.price_type)
             })
             .collect();
 
@@ -71,17 +74,17 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         let mut wishlist_options = vec![
             serenity::CreateSelectMenuOption::new("All my wishlists", "all_wishlists")
                 .description("Combine every registered steamid")
-                .default_selection(selected_wishlist.is_none()),
+                .default_selection(state.selected_wishlist.is_none()),
         ];
 
-        let user_wishlists = ctx_data.handler.get_users_for(author_id);
+        let user_wishlists = state.ctx_data.handler.get_users_for(state.author_id);
         for (steamid, count) in user_wishlists {
             wishlist_options.push(
                 serenity::CreateSelectMenuOption::new(
                     format!("SteamID {steamid} ({count} game(s))"),
                     format!("user_{steamid}"),
                 )
-                .default_selection(selected_wishlist == Some(steamid)),
+                .default_selection(state.selected_wishlist == Some(steamid)),
             );
         }
 
@@ -95,8 +98,8 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         let wish_bar = serenity::CreateActionRow::SelectMenu(wishlist_menu);
         let sel_bar = serenity::CreateActionRow::SelectMenu(select_menu);
         let embed = serenity::CreateEmbed::new()
-            .title(price_type.display_title())
-            .description(format!("cur page {}", page))
+            .title(state.price_type.display_title())
+            .description(format!("cur page {}", state.page))
             .fields(
                 page_items
                     .iter()
@@ -104,22 +107,21 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             )
             .footer(serenity::CreateEmbedFooter::new("GGDealsHandler bot"))
             .timestamp(serenity::Timestamp::from(
-                ctx_data.handler.get_last_refresh(),
+                state.ctx_data.handler.get_last_refresh(),
             ));
 
         (embed, vec![nav_buttons, sel_bar, wish_bar])
     }
 
-    let (embed, components) = make_page_reply(
-        current_page,
-        &all_prices,
+    let (embed, components) = make_page_reply(PageState {
+        page: current_page,
+        all_prices: &all_prices,
         price_type,
-        items_per_page,
         total_pages,
         author_id,
-        None,
-        ctx.data(),
-    )
+        selected_wishlist,
+        ctx_data: ctx.data(),
+    })
     .await;
 
     let reply = ctx
@@ -142,7 +144,7 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         let option = press.data.custom_id.as_str();
         if option == "prev_btn" {
             current_page = current_page.saturating_sub(1)
-        } else if option == "next_btn" && current_page < total_pages - 1 {
+        } else if option == "next_btn" && current_page < total_pages.saturating_sub(1) {
             current_page += 1;
         } else {
             let selected_id =
@@ -186,20 +188,19 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             );
 
             total_items = all_prices.len();
-            total_pages = total_items.div_ceil(items_per_page);
+            total_pages = total_items.div_ceil(ITEMS_PER_PAGE);
             current_page = 0;
         }
 
-        let (embed, components) = make_page_reply(
-            current_page,
-            &all_prices,
+        let (embed, components) = make_page_reply(PageState {
+            page: current_page,
+            all_prices: &all_prices,
             price_type,
-            items_per_page,
             total_pages,
             author_id,
             selected_wishlist,
-            ctx.data(),
-        )
+            ctx_data: ctx.data(),
+        })
         .await;
 
         press
@@ -214,16 +215,15 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             .await?;
     }
 
-    let (embed, _) = make_page_reply(
-        current_page,
-        &all_prices,
+    let (embed, _) = make_page_reply(PageState {
+        page: current_page,
+        all_prices: &all_prices,
         price_type,
-        items_per_page,
         total_pages,
         author_id,
         selected_wishlist,
-        ctx.data(),
-    )
+        ctx_data: ctx.data(),
+    })
     .await;
     reply
         .edit(

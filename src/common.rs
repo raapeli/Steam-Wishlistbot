@@ -43,7 +43,9 @@ impl From<serde_json::Error> for ApiError {
 }
 
 //TODO: Save current and historical for on site formatting maybe
+//Allow dead code for future proofing
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct PriceEntry {
     pub appid: u32,
     pub title: String,
