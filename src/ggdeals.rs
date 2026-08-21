@@ -55,6 +55,32 @@ impl From<serde_json::Error> for ApiError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PriceType {
+    Retail,
+    Keyshop,
+}
+
+impl PriceType {
+    pub fn display_title(&self) -> &'static str {
+        match self {
+            PriceType::Retail => "Retail prices",
+            PriceType::Keyshop => "Keyshop prices",
+        }
+    }
+
+    pub fn all_variants() -> &'static [Self] {
+        &[Self::Retail, Self::Keyshop]
+    }
+
+    pub fn custom_id(&self) -> String {
+        match self {
+            Self::Retail => "view_retail".to_string(),
+            Self::Keyshop => "view_keyshop".to_string(),
+        }
+    }
+}
+
 fn currency_symbol(cur: &str) -> &str {
     match cur {
         "EUR" => "€",
@@ -383,14 +409,12 @@ impl GGDealsHandler {
         }
         Ok(())
     }
-
-    /// Gets prices with respect to a discord_id.
-    /// If wishlist option is empty returns all wishlists
-    pub fn get_retail_prices(
+    pub fn get_prices_by_discord_id(
         &self,
         discord_id: u64,
         wishlist: Option<u64>,
-    ) -> BTreeMap<String, (String, String)> {
+        price_type: PriceType,
+    ) -> BTreeMap<u32, (String, (String, String))> {
         let Some(appids) = self.appids_for(discord_id, wishlist) else {
             return BTreeMap::new();
         };
@@ -399,24 +423,7 @@ impl GGDealsHandler {
             .price_data
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.retail_prices_for_appids(&data.gg_deals_data, &appids)
-    }
-
-    /// Gets prices with respect to a discord_id.
-    /// If wishlist option is empty returns all wishlists
-    pub fn get_keyshop_prices(
-        &self,
-        discord_id: u64,
-        wishlist: Option<u64>,
-    ) -> BTreeMap<String, (String, String)> {
-        let Some(appids) = self.appids_for(discord_id, wishlist) else {
-            return BTreeMap::new();
-        };
-        let data = self
-            .price_data
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.keyshop_prices_for_appids(&data.gg_deals_data, &appids)
+        self.prices_for_appids(&data.gg_deals_data, &appids, price_type)
     }
 
     fn appids_for(&self, discord_id: u64, wishlist: Option<u64>) -> Option<Vec<u32>> {
@@ -442,54 +449,38 @@ impl GGDealsHandler {
         }
     }
 
-    fn retail_prices_for_appids(
+    fn prices_for_appids(
         &self,
         gg_deals_data: &HashMap<u32, Option<GamePrices>>,
         appids: &[u32],
-    ) -> BTreeMap<String, (String, String)> {
+        price_type: PriceType,
+    ) -> BTreeMap<u32, (String, (String, String))> {
         appids
             .iter()
-            .filter_map(|appid| gg_deals_data.get(appid))
-            .filter_map(|game| game.as_ref())
-            .map(|g| {
-                (
-                    g.title.clone(),
-                    (
-                        format!(
-                            "{}/{} {}",
-                            g.prices.current_retail.as_deref().unwrap_or("-"),
-                            g.prices.historical_retail.as_deref().unwrap_or("-"),
-                            currency_symbol(&g.prices.currency),
-                        ),
-                        g.url.clone(),
-                    ),
-                )
-            })
-            .collect()
-    }
+            .filter_map(|&appid| {
+                let game = gg_deals_data.get(&appid).and_then(Option::as_ref)?;
 
-    fn keyshop_prices_for_appids(
-        &self,
-        gg_deals_data: &HashMap<u32, Option<GamePrices>>,
-        appids: &[u32],
-    ) -> BTreeMap<String, (String, String)> {
-        appids
-            .iter()
-            .filter_map(|appid| gg_deals_data.get(appid))
-            .filter_map(|game| game.as_ref())
-            .map(|g| {
-                (
-                    g.title.clone(),
-                    (
-                        format!(
-                            "{}/{} {}",
-                            g.prices.current_keyshops.as_deref().unwrap_or("-"),
-                            g.prices.historical_keyshops.as_deref().unwrap_or("-"),
-                            currency_symbol(&g.prices.currency),
-                        ),
-                        g.url.clone(),
+                let (current, historical) = match price_type {
+                    PriceType::Retail => (
+                        game.prices.current_retail.as_deref(),
+                        game.prices.historical_retail.as_deref(),
                     ),
-                )
+                    PriceType::Keyshop => (
+                        game.prices.current_keyshops.as_deref(),
+                        game.prices.historical_keyshops.as_deref(),
+                    ),
+                };
+
+                let formatted_price = format!(
+                    "{}/{} {}",
+                    current.unwrap_or("-"),
+                    historical.unwrap_or("-"),
+                    currency_symbol(&game.prices.currency)
+                );
+                Some((
+                    appid,
+                    (game.title.clone(), (formatted_price, game.url.clone())),
+                ))
             })
             .collect()
     }
@@ -1097,14 +1088,14 @@ mod tests {
 
         let formatted = {
             let data = prices(&h);
-            h.retail_prices_for_appids(&data.gg_deals_data, &[1, 2, 3, 999])
+            h.prices_for_appids(&data.gg_deals_data, &[1, 2, 3, 999], PriceType::Retail)
         };
 
         assert_eq!(formatted.len(), 2);
-        let (price, url) = formatted.get("Game One").unwrap();
+        let (_, (price, url)) = formatted.get(&1).unwrap();
         assert_eq!(price, "10.00/- €");
         assert_eq!(url, "https://gg.deals/game/Game One/");
-        let (price, _) = formatted.get("No Prices").unwrap();
+        let (_, (price, _)) = formatted.get(&2).unwrap();
         assert_eq!(price, "-/- €");
     }
 
@@ -1121,14 +1112,14 @@ mod tests {
 
         let formatted = {
             let data = prices(&h);
-            h.keyshop_prices_for_appids(&data.gg_deals_data, &[1, 2, 3, 999])
+            h.prices_for_appids(&data.gg_deals_data, &[1, 2, 3, 999], PriceType::Keyshop)
         };
 
         assert_eq!(formatted.len(), 2);
-        let (price, url) = formatted.get("Game One").unwrap();
+        let (_, (price, url)) = formatted.get(&1).unwrap();
         assert_eq!(price, "8.00/- €");
         assert_eq!(url, "https://gg.deals/game/Game One/");
-        let (price, _) = formatted.get("No Prices").unwrap();
+        let (_, (price, _)) = formatted.get(&2).unwrap();
         assert_eq!(price, "-/- €");
     }
 
@@ -1141,9 +1132,9 @@ mod tests {
 
         let formatted = {
             let data = prices(&h);
-            h.retail_prices_for_appids(&data.gg_deals_data, &[1])
+            h.prices_for_appids(&data.gg_deals_data, &[1], PriceType::Retail)
         };
-        let (price, _) = formatted.get("One").unwrap();
+        let (_, (price, _)) = formatted.get(&1).unwrap();
 
         assert!(price.ends_with('$'), "expected USD price, got {price}");
     }
@@ -1157,9 +1148,9 @@ mod tests {
 
         let formatted = {
             let data = prices(&h);
-            h.keyshop_prices_for_appids(&data.gg_deals_data, &[1])
+            h.prices_for_appids(&data.gg_deals_data, &[1], PriceType::Keyshop)
         };
-        let (price, _) = formatted.get("One").unwrap();
+        let (_, (price, _)) = formatted.get(&1).unwrap();
 
         assert!(price.ends_with('$'), "expected USD price, got {price}");
     }
@@ -1177,19 +1168,25 @@ mod tests {
             .users
             .insert(100, BTreeMap::from([(1000, vec![1]), (2000, vec![2])]));
 
-        let all_retail = h.get_retail_prices(100, None);
-        assert!(all_retail.contains_key("One") && all_retail.contains_key("Two"));
+        let all_retail = h.get_prices_by_discord_id(100, None, PriceType::Retail);
+        assert!(all_retail.contains_key(&1) && all_retail.contains_key(&2));
 
-        let only_one = h.get_retail_prices(100, Some(1000));
-        assert!(only_one.contains_key("One"));
-        assert!(!only_one.contains_key("Two"));
+        let only_one = h.get_prices_by_discord_id(100, Some(1000), PriceType::Retail);
+        assert!(only_one.contains_key(&1));
+        assert!(!only_one.contains_key(&2));
 
-        let only_two = h.get_keyshop_prices(100, Some(2000));
-        assert!(only_two.contains_key("Two"));
-        assert!(!only_two.contains_key("One"));
+        let only_two = h.get_prices_by_discord_id(100, Some(2000), PriceType::Keyshop);
+        assert!(only_two.contains_key(&2));
+        assert!(!only_two.contains_key(&1));
 
-        assert!(h.get_retail_prices(100, Some(9999)).is_empty());
-        assert!(h.get_keyshop_prices(999, None).is_empty());
+        assert!(
+            h.get_prices_by_discord_id(100, Some(9999), PriceType::Retail)
+                .is_empty()
+        );
+        assert!(
+            h.get_prices_by_discord_id(999, None, PriceType::Keyshop)
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1321,7 +1318,7 @@ mod tests {
         h.gg = ggdeals_client(&base_url);
 
         let (result, retail) = tokio::join!(h.update_prices_if_stale(), async {
-            h.get_retail_prices(100, None)
+            h.get_prices_by_discord_id(100, None, PriceType::Retail)
         });
 
         result.unwrap();
@@ -1426,15 +1423,15 @@ mod tests {
             .users
             .insert(100, BTreeMap::from([(1000, vec![1]), (2000, vec![2])]));
 
-        let result = h.get_retail_prices(100, None);
+        let result = h.get_prices_by_discord_id(100, None, PriceType::Retail);
 
         assert_eq!(result.len(), 2);
-        assert!(result.contains_key("One"));
-        assert!(result.contains_key("Two"));
+        assert!(result.contains_key(&1));
+        assert!(result.contains_key(&2));
     }
 
     #[tokio::test]
-    async fn get_keyshop_prices_subset() {
+    async fn get_prices_by_discord_id_subset() {
         let h = handler().await;
         prices(&h)
             .gg_deals_data
@@ -1446,10 +1443,10 @@ mod tests {
             .users
             .insert(100, BTreeMap::from([(1000, vec![1]), (2000, vec![2])]));
 
-        let result = h.get_keyshop_prices(100, Some(1000));
+        let result = h.get_prices_by_discord_id(100, Some(1000), PriceType::Keyshop);
 
         assert_eq!(result.len(), 1);
-        assert!(result.contains_key("One"));
+        assert!(result.contains_key(&1));
     }
 
     #[tokio::test]
@@ -1471,7 +1468,7 @@ mod tests {
 
         h.add_user(100, 2000).await.unwrap();
 
-        let result = h.get_retail_prices(100, None);
+        let result = h.get_prices_by_discord_id(100, None, PriceType::Retail);
         assert_eq!(result.len(), 3);
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
@@ -1505,7 +1502,7 @@ mod tests {
             .insert(1, Some(game("Game 1", Some("10.00"), None)));
 
         let (removed, prices) = tokio::join!(async { h.remove_user(100, 1000) }, async {
-            h.get_retail_prices(100, None)
+            h.get_prices_by_discord_id(100, None, PriceType::Retail)
         });
 
         assert!(removed);
@@ -1516,10 +1513,22 @@ mod tests {
     async fn get_prices_for_user_with_no_wishlists_returns_empty() {
         let h = handler().await;
 
-        assert!(h.get_retail_prices(100, None).is_empty());
-        assert!(h.get_keyshop_prices(100, None).is_empty());
-        assert!(h.get_retail_prices(100, Some(1000)).is_empty());
-        assert!(h.get_keyshop_prices(100, Some(1000)).is_empty());
+        assert!(
+            h.get_prices_by_discord_id(100, None, PriceType::Retail)
+                .is_empty()
+        );
+        assert!(
+            h.get_prices_by_discord_id(100, None, PriceType::Keyshop)
+                .is_empty()
+        );
+        assert!(
+            h.get_prices_by_discord_id(100, Some(1000), PriceType::Retail)
+                .is_empty()
+        );
+        assert!(
+            h.get_prices_by_discord_id(100, Some(1000), PriceType::Keyshop)
+                .is_empty()
+        );
     }
 
     #[tokio::test]

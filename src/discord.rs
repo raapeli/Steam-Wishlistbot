@@ -2,7 +2,7 @@ use poise::serenity_prelude as serenity;
 use std::sync::Arc;
 use std::{env, vec};
 
-use crate::ggdeals::GGDealsHandler;
+use crate::ggdeals::{GGDealsHandler, PriceType};
 
 struct Data {
     handler: Arc<GGDealsHandler>,
@@ -10,53 +10,17 @@ struct Data {
 type PoError = Box<dyn std::error::Error + Send + Sync>;
 type Context<'a> = poise::Context<'a, Data, PoError>;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PriceType {
-    Retail,
-    Keyshop,
-}
-
-impl PriceType {
-    fn display_title(&self) -> &'static str {
-        match self {
-            PriceType::Retail => "Retail prices",
-            PriceType::Keyshop => "Keyshop prices",
-        }
-    }
-
-    fn all_variants() -> &'static [Self] {
-        &[Self::Retail, Self::Keyshop]
-    }
-
-    fn custom_id(&self) -> String {
-        match self {
-            Self::Retail => "view_retail".to_string(),
-            Self::Keyshop => "view_keyshop".to_string(),
-        }
-    }
-}
-
 async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Result<(), PoError> {
     let mut price_type = initial_price_type;
     let author_id = ctx.author().id.get();
     let mut selected_wishlist: Option<u64> = None;
 
-    let mut all_prices: Vec<(String, (String, String))> = {
-        match price_type {
-            PriceType::Retail => ctx
-                .data()
-                .handler
-                .get_retail_prices(author_id, selected_wishlist)
-                .into_iter()
-                .collect(),
-            PriceType::Keyshop => ctx
-                .data()
-                .handler
-                .get_keyshop_prices(author_id, selected_wishlist)
-                .into_iter()
-                .collect(),
-        }
-    };
+    let mut all_prices: Vec<(u32, (String, (String, String)))> = ctx
+        .data()
+        .handler
+        .get_prices_by_discord_id(author_id, selected_wishlist, price_type)
+        .into_iter()
+        .collect();
     let mut total_items = all_prices.len();
     let items_per_page = 21;
     let mut total_pages = total_items.div_ceil(items_per_page);
@@ -66,7 +30,7 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
     #[allow(clippy::too_many_arguments)]
     async fn make_page_reply(
         page: usize,
-        all_prices: &[(String, (String, String))],
+        all_prices: &[(u32, (String, (String, String)))],
         price_type: PriceType,
         items_per_page: usize,
         total_pages: usize,
@@ -137,7 +101,7 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             .fields(
                 page_items
                     .iter()
-                    .map(|(title, (price, url))| (title, format!("[{price}]({url})"), true)),
+                    .map(|(_, (title, (price, url)))| (title, format!("[{price}]({url})"), true)),
             )
             .footer(serenity::CreateEmbedFooter::new("GGDealsHandler bot"))
             .timestamp(serenity::Timestamp::from(
@@ -216,20 +180,12 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         }
 
         if changed_view {
-            all_prices = match price_type {
-                PriceType::Retail => ctx
-                    .data()
-                    .handler
-                    .get_retail_prices(author_id, selected_wishlist)
-                    .into_iter()
-                    .collect(),
-                PriceType::Keyshop => ctx
-                    .data()
-                    .handler
-                    .get_keyshop_prices(author_id, selected_wishlist)
-                    .into_iter()
-                    .collect(),
-            };
+            all_prices = ctx
+                .data()
+                .handler
+                .get_prices_by_discord_id(author_id, selected_wishlist, price_type)
+                .into_iter()
+                .collect();
 
             total_items = all_prices.len();
             total_pages = total_items.div_ceil(items_per_page);
