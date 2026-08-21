@@ -233,22 +233,23 @@ impl PriceData {
         }
     }
 
-    fn apply_response(&mut self, response: GGDealsResponse, db_path: impl AsRef<Path>) {
-        self.gg_deals_data = response.data.clone();
+    fn apply_response(
+        &mut self,
+        gg_deals_data: HashMap<u32, Option<GamePrices>>,
+        db_path: impl AsRef<Path>,
+    ) {
+        let db_path = db_path.as_ref();
+        self.gg_deals_data = gg_deals_data;
         self.last_updated_timestamp = chrono::Local::now();
 
         match serde_json::to_vec(self) {
             Ok(data) => {
-                info!("Saving data to file: {}", db_path.as_ref().display());
-                match std::fs::write(db_path.as_ref(), data) {
+                info!("Saving data to file: {}", db_path.display());
+                match std::fs::write(db_path, data) {
                     Ok(_) => {
                         info!("Write successful")
                     }
-                    Err(e) => error!(
-                        "Writing to file {} failed with: {}",
-                        db_path.as_ref().display(),
-                        e
-                    ),
+                    Err(e) => error!("Writing to file {} failed with: {}", db_path.display(), e),
                 }
             }
             Err(e) => error!("Data serialization failed with: {}\nData: {:?}", e, self),
@@ -309,7 +310,7 @@ impl GGDealsHandler {
         self.price_data
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .apply_response(response, &self.db_path);
+            .apply_response(response.data, &self.db_path);
         Ok(())
     }
 
@@ -927,7 +928,10 @@ mod tests {
             data: HashMap::from([(1, Some(game("New", Some("20"), None)))]),
         };
 
-        pd.apply_response(response, std::env::temp_dir().join("wl_test_apply.json"));
+        pd.apply_response(
+            response.data,
+            std::env::temp_dir().join("wl_test_apply.json"),
+        );
 
         assert_eq!(
             pd.gg_deals_data.get(&1).unwrap().as_ref().unwrap().title,
