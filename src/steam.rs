@@ -2,7 +2,7 @@ use std::result::Result;
 
 use serde::Deserialize;
 
-use crate::ggdeals;
+use crate::common::{self, ApiError};
 
 #[derive(Deserialize, Debug)]
 struct WishlistItem {
@@ -43,20 +43,15 @@ impl SteamClient {
         Self { client, base_url }
     }
 
-    pub async fn fetch_wishlist(&self, steam_id: u64) -> Result<Vec<u32>, ggdeals::ApiError> {
-        let bytes = self
-            .client
-            .get(std::format!(
+    pub async fn fetch_wishlist(&self, steam_id: u64) -> Result<Vec<u32>, ApiError> {
+        let response: SteamWishListResponse = common::fetch_json(
+            &self.client,
+            &format!(
                 "{}/IWishlistService/GetWishlist/v1/?steamid={}",
-                self.base_url,
-                steam_id
-            ))
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
-        let response: SteamWishListResponse = serde_json::from_slice(&bytes)?;
+                self.base_url, steam_id
+            ),
+        )
+        .await?;
 
         Ok(response
             .response
@@ -75,8 +70,6 @@ mod tests {
     use std::net::Shutdown;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use crate::ggdeals::ApiError;
 
     use super::*;
 

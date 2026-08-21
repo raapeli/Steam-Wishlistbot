@@ -7,79 +7,17 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fmt,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+use crate::common;
+use crate::common::ApiError;
+use crate::common::MutexExt;
+use crate::common::PriceType;
 use crate::steam::SteamClient;
-
-#[derive(Debug)]
-pub enum ApiError {
-    UnsuccesfulResponse,
-    Http(reqwest::Error),
-    Decode(serde_json::Error),
-}
-
-impl fmt::Display for ApiError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ApiError::UnsuccesfulResponse => write!(f, "Unsuccesfull response from gg.deals"),
-            ApiError::Http(e) => write!(f, "HTTP error: {e}"),
-            ApiError::Decode(e) => write!(f, "Deserialization error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for ApiError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            ApiError::Http(e) => Some(e),
-            ApiError::Decode(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<reqwest::Error> for ApiError {
-    fn from(err: reqwest::Error) -> Self {
-        ApiError::Http(err)
-    }
-}
-
-impl From<serde_json::Error> for ApiError {
-    fn from(err: serde_json::Error) -> Self {
-        ApiError::Decode(err)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PriceType {
-    Retail,
-    Keyshop,
-}
-
-impl PriceType {
-    pub fn display_title(&self) -> &'static str {
-        match self {
-            PriceType::Retail => "Retail prices",
-            PriceType::Keyshop => "Keyshop prices",
-        }
-    }
-
-    pub fn all_variants() -> &'static [Self] {
-        &[Self::Retail, Self::Keyshop]
-    }
-
-    pub fn custom_id(&self) -> String {
-        match self {
-            Self::Retail => "view_retail".to_string(),
-            Self::Keyshop => "view_keyshop".to_string(),
-        }
-    }
-}
 
 fn currency_symbol(cur: &str) -> &str {
     match cur {
@@ -155,21 +93,17 @@ impl GGDealsClient {
 
         // Process the ids in chunks due to api limits
         for chunk in all_ids.chunks(CHUNK_SIZE) {
-            let bytes = self
-                .client
-                .get(format!(
+            let response: GGDealsResponse = common::fetch_json(
+                &self.client,
+                &format!(
                     "{}/v1/prices/by-steam-app-id/?key={}&ids={}&region={}",
                     self.base_url,
                     self.api_key,
                     chunk.iter().join(","),
                     self.region
-                ))
-                .send()
-                .await?
-                .error_for_status()?
-                .bytes()
-                .await?;
-            let response: GGDealsResponse = serde_json::from_slice(&bytes)?;
+                ),
+            )
+            .await?;
             if !response.success {
                 return Err(ApiError::UnsuccesfulResponse);
             }
@@ -308,14 +242,13 @@ impl GGDealsHandler {
         })
     }
     pub fn ser(&self) -> String {
-        serde_json::to_string(&self.price_data.lock().unwrap().gg_deals_data).unwrap()
+        serde_json::to_string(&self.price_data.lock_poison_free().gg_deals_data).unwrap()
     }
 
     /// Appids currently tracked, derived from the users map
     fn tracked_ids(&self) -> Vec<u32> {
         self.wishlist_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .lock_poison_free()
             .users
             .values()
             .flat_map(|w| w.values())
@@ -330,8 +263,7 @@ impl GGDealsHandler {
         let ids: Vec<u32> = self.tracked_ids();
         let response = self.gg.fetch_prices(&ids).await?;
         self.price_data
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .lock_poison_free()
             .apply_response(response.data, &self.db_path);
         Ok(())
     }
@@ -343,10 +275,7 @@ impl GGDealsHandler {
         ids.extend(appids.iter().copied());
         let response = self.gg.fetch_prices(&ids).await?;
         {
-            let mut state = self
-                .wishlist_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.wishlist_state.lock_poison_free();
             state
                 .users
                 .entry(discord_id)
@@ -354,17 +283,13 @@ impl GGDealsHandler {
                 .insert(steam_id, appids.to_vec());
         }
         self.price_data
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .lock_poison_free()
             .apply_response(response.data, &self.db_path);
         Ok(())
     }
 
     pub fn remove_user(&self, discord_id: u64, steam_id: u64) -> bool {
-        let mut s = self
-            .wishlist_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut s = self.wishlist_state.lock_poison_free();
         if let Some(wishlists) = { s.users.get_mut(&discord_id) } {
             if wishlists.remove(&steam_id).is_none() {
                 return false;
@@ -384,10 +309,7 @@ impl GGDealsHandler {
     // }
 
     pub fn get_users_for(&self, discord_id: u64) -> Vec<(u64, usize)> {
-        let s = self
-            .wishlist_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let s = self.wishlist_state.lock_poison_free();
         s.users
             .get(&discord_id)
             .into_iter()
@@ -397,16 +319,8 @@ impl GGDealsHandler {
     }
 
     pub async fn update_prices_if_stale(&self) -> Result<(), ApiError> {
-        let stale = self
-            .price_data
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_stale();
-        let has_users = self
-            .wishlist_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .has_users();
+        let stale = self.price_data.lock_poison_free().is_stale();
+        let has_users = self.wishlist_state.lock_poison_free().has_users();
         if stale && has_users {
             self.update_price_list().await?; // no lock held here
         }
@@ -422,18 +336,12 @@ impl GGDealsHandler {
             return BTreeMap::new();
         };
 
-        let data = self
-            .price_data
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let data = self.price_data.lock_poison_free();
         self.prices_for_appids(&data.gg_deals_data, &appids, price_type)
     }
 
     fn appids_for(&self, discord_id: u64, wishlist: Option<u64>) -> Option<Vec<u32>> {
-        let s = self
-            .wishlist_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let s = self.wishlist_state.lock_poison_free();
         match wishlist {
             Some(steam_id) => s
                 .users
@@ -489,10 +397,7 @@ impl GGDealsHandler {
     }
 
     pub fn get_last_refresh(&self) -> chrono::DateTime<chrono::Local> {
-        self.price_data
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .last_updated_timestamp
+        self.price_data.lock_poison_free().last_updated_timestamp
     }
 }
 
@@ -537,13 +442,11 @@ mod tests {
     }
 
     fn state(h: &GGDealsHandler) -> std::sync::MutexGuard<'_, WishlistState> {
-        h.wishlist_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        h.wishlist_state.lock_poison_free()
     }
 
     fn prices(h: &GGDealsHandler) -> std::sync::MutexGuard<'_, PriceData> {
-        h.price_data.lock().unwrap_or_else(PoisonError::into_inner)
+        h.price_data.lock_poison_free()
     }
 
     fn game(title: &str, retail: Option<&str>, keyshop: Option<&str>) -> GamePrices {

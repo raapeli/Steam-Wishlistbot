@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
+mod common;
 mod discord;
 mod ggdeals;
 mod steam;

@@ -2,7 +2,8 @@ use poise::serenity_prelude as serenity;
 use std::sync::Arc;
 use std::{env, vec};
 
-use crate::ggdeals::{GGDealsHandler, PriceType};
+use crate::common::PriceType;
+use crate::ggdeals::GGDealsHandler;
 
 struct Data {
     handler: Arc<GGDealsHandler>,
