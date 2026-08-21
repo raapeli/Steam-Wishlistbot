@@ -217,7 +217,7 @@ impl PriceData {
             warn!("No persistence data. (File might be empty)");
             Self {
                 gg_deals_data: HashMap::new(),
-                last_updated_timestamp: chrono::Local.timestamp_nanos(100),
+                last_updated_timestamp: chrono::DateTime::UNIX_EPOCH.into(),
             }
         } else {
             match serde_json::from_slice::<PriceData>(&contents) {
