@@ -2,7 +2,7 @@ use poise::serenity_prelude as serenity;
 use std::sync::Arc;
 use std::{env, vec};
 
-use crate::common::PriceType;
+use crate::common::{PriceEntry, PriceType};
 use crate::ggdeals::GGDealsHandler;
 
 struct Data {
@@ -16,12 +16,10 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
     let author_id = ctx.author().id.get();
     let mut selected_wishlist: Option<u64> = None;
 
-    let mut all_prices: Vec<(u32, (String, (String, String)))> = ctx
-        .data()
-        .handler
-        .get_prices_by_discord_id(author_id, selected_wishlist, price_type)
-        .into_iter()
-        .collect();
+    let mut all_prices: Vec<PriceEntry> =
+        ctx.data()
+            .handler
+            .get_prices_by_discord_id(author_id, selected_wishlist, price_type);
     let mut total_items = all_prices.len();
     let items_per_page = 21;
     let mut total_pages = total_items.div_ceil(items_per_page);
@@ -31,7 +29,7 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
     #[allow(clippy::too_many_arguments)]
     async fn make_page_reply(
         page: usize,
-        all_prices: &[(u32, (String, (String, String)))],
+        all_prices: &[PriceEntry],
         price_type: PriceType,
         items_per_page: usize,
         total_pages: usize,
@@ -102,7 +100,7 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             .fields(
                 page_items
                     .iter()
-                    .map(|(_, (title, (price, url)))| (title, format!("[{price}]({url})"), true)),
+                    .map(|x| (&x.title, format!("[{}]({})", x.title, x.url), true)),
             )
             .footer(serenity::CreateEmbedFooter::new("GGDealsHandler bot"))
             .timestamp(serenity::Timestamp::from(
@@ -181,12 +179,11 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         }
 
         if changed_view {
-            all_prices = ctx
-                .data()
-                .handler
-                .get_prices_by_discord_id(author_id, selected_wishlist, price_type)
-                .into_iter()
-                .collect();
+            all_prices = ctx.data().handler.get_prices_by_discord_id(
+                author_id,
+                selected_wishlist,
+                price_type,
+            );
 
             total_items = all_prices.len();
             total_pages = total_items.div_ceil(items_per_page);

@@ -42,6 +42,15 @@ impl From<serde_json::Error> for ApiError {
     }
 }
 
+//TODO: Save current and historical for on site formatting maybe
+#[derive(Clone, Debug)]
+pub struct PriceEntry {
+    pub appid: u32,
+    pub title: String,
+    pub price: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PriceType {
     Retail,
@@ -68,6 +77,7 @@ impl PriceType {
     }
 }
 
+/// GET from url that returns json and deserialize it
 pub async fn fetch_json<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     url: impl reqwest::IntoUrl,
