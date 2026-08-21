@@ -518,6 +518,8 @@ impl GGDealsHandler {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
     use std::error::Error;
     use std::io::{Read, Write};
