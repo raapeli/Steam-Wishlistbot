@@ -1,6 +1,6 @@
 use poise::serenity_prelude as serenity;
 use std::sync::Arc;
-use std::{env, vec};
+use std::vec;
 
 use crate::common::{PriceEntry, PriceType};
 use crate::ggdeals::GGDealsHandler;
@@ -365,10 +365,7 @@ async fn menu(ctx: Context<'_>) -> Result<(), PoError> {
     Ok(())
 }
 
-pub async fn run(handler: Arc<GGDealsHandler>) -> std::result::Result<(), PoError> {
-    //TODO: Move env parsing to main
-    let token = env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN not set");
-
+pub async fn run(handler: Arc<GGDealsHandler>, token: String) -> std::result::Result<(), PoError> {
     let intents =
         serenity::GatewayIntents::non_privileged() | serenity::GatewayIntents::MESSAGE_CONTENT;
 
