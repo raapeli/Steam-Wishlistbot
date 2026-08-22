@@ -79,7 +79,7 @@ impl PriceType {
     }
 }
 
-/// GET from url that returns json and deserialize it
+/// GET from url that returns JSON and deserialize it
 pub async fn fetch_json<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     url: impl reqwest::IntoUrl,

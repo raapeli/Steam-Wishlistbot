@@ -365,7 +365,7 @@ async fn menu(ctx: Context<'_>) -> Result<(), PoError> {
     Ok(())
 }
 
-pub async fn run(handler: Arc<GGDealsHandler>, token: String) -> std::result::Result<(), PoError> {
+pub async fn run(handler: Arc<GGDealsHandler>, token: String) -> Result<(), PoError> {
     let intents =
         serenity::GatewayIntents::non_privileged() | serenity::GatewayIntents::MESSAGE_CONTENT;
 

@@ -244,7 +244,7 @@ impl PriceData {
                 }
 
                 other => {
-                    tracing::error!(
+                    error!(
                         "Something went wrong while reading peristence file: {} with error: {:?}. Using empty values.",
                         db_path.display(),
                         other
@@ -261,16 +261,13 @@ impl PriceData {
                 last_updated_timestamp: chrono::DateTime::UNIX_EPOCH.into(),
             }
         } else {
-            match serde_json::from_slice::<PriceData>(&contents) {
-                Ok(x) => x,
-                Err(e) => {
-                    warn!("Deserialization failed with err: {}. Using empty data", e);
-                    Self {
-                        gg_deals_data: HashMap::new(),
-                        last_updated_timestamp: chrono::Local.timestamp_nanos(100),
-                    }
+            serde_json::from_slice::<PriceData>(&contents).unwrap_or_else(|e| {
+                warn!("Deserialization failed with err: {}. Using empty data", e);
+                Self {
+                    gg_deals_data: HashMap::new(),
+                    last_updated_timestamp: chrono::Local.timestamp_nanos(100),
                 }
-            }
+            })
         }
     }
 
@@ -338,7 +335,7 @@ pub struct GGDealsHandler {
     price_data: Arc<Mutex<PriceData>>,
     db_path: PathBuf,
     /// Guards against multiple concurrent background retry loops.
-    background_fetch_running: Arc<std::sync::atomic::AtomicBool>,
+    background_fetch_running: Arc<AtomicBool>,
     deferred_ids: Arc<Mutex<BTreeSet<u32>>>,
 }
 
@@ -357,7 +354,7 @@ impl GGDealsHandler {
             })),
             price_data: Arc::new(Mutex::new(PriceData::new(db_path.as_ref()))),
             db_path: db_path.as_ref().to_path_buf(),
-            background_fetch_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            background_fetch_running: Arc::new(AtomicBool::new(false)),
             deferred_ids: Arc::new(Mutex::new(BTreeSet::new())),
         })
     }
@@ -1378,10 +1375,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         assert_eq!(deferred(&h), vec![1]);
-        assert!(
-            prices(&h).last_updated_timestamp == cached_at,
-            "a rate-limited background run must not mark the cache fresh"
-        );
+        assert_eq!(prices(&h).last_updated_timestamp, cached_at, "a rate-limited background run must not mark the cache fresh");
     }
 
     #[tokio::test]
