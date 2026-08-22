@@ -8,6 +8,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) fn spawn_mock_server(
     responder: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
 ) -> (String, Arc<AtomicUsize>) {
+    spawn_mock_server_with_headers(move |request| {
+        let (status, body) = responder(request);
+        (status, Vec::new(), body)
+    })
+}
+
+pub(crate) fn spawn_mock_server_with_headers(
+    responder: impl Fn(&str) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
+) -> (String, Arc<AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let request_count = Arc::new(AtomicUsize::new(0));
@@ -38,12 +47,17 @@ pub(crate) fn spawn_mock_server(
                 }
 
                 let request = String::from_utf8_lossy(&request).into_owned();
-                let (status, body) = responder(&request);
+                let (status, headers, body) = responder(&request);
                 let reason = if status == 200 { "OK" } else { "ERROR" };
-                let response = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                let mut response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
                     body.len()
                 );
+                for (name, value) in &headers {
+                    response.push_str(&format!("{name}: {value}\r\n"));
+                }
+                response.push_str("\r\n");
+                response.push_str(&body);
                 let _ = stream.write_all(response.as_bytes());
                 let _ = stream.shutdown(Shutdown::Both);
             });

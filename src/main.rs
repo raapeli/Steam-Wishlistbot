@@ -80,6 +80,7 @@ fn run_update_service(
 
         loop {
             timer.tick().await;
+            info!("Running bg updater!");
             handler.update_prices_if_stale().await?;
         }
     })
@@ -155,6 +156,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             handler.update_prices_if_stale().await?;
         } else if trimmed == "print" {
             println!("{}", handler.ser());
+        } else if trimmed == "overflow" {
+            handler.track_appids(1, 1, (1000..3000).collect()).await?;
         }
     }
     Ok(())

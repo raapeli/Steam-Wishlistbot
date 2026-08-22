@@ -153,7 +153,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bug_fetch_wishlist_missing_items_returns_empty_vec() {
+    async fn fetch_wishlist_missing_items_returns_empty_vec() {
         let (base_url, _) = spawn_mock_server(|_| (200, r#"{"response":{}}"#.to_string()));
         let client = steam_client(&base_url);
 
