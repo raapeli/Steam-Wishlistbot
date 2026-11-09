@@ -403,10 +403,12 @@ impl GGDealsHandler {
 
     /// Gets prices with respect to a discord_id.
     /// If wishlist option is empty returns all wishlists
-    pub fn get_retail_prices(
+    pub fn get_prices(
         &self,
         discord_id: u64,
         wishlist: Option<u64>,
+        // If true returns retail prices, else keyshop
+        retail: bool, 
     ) -> BTreeMap<String, (String, String)> {
         let Some(appids) = self.appids_for(discord_id, wishlist) else {
             return BTreeMap::new();
@@ -416,24 +418,12 @@ impl GGDealsHandler {
             .price_data
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.retail_prices_for_appids(&data.gg_deals_data, &appids)
-    }
-
-    /// Gets prices with respect to a discord_id.
-    /// If wishlist option is empty returns all wishlists
-    pub fn get_keyshop_prices(
-        &self,
-        discord_id: u64,
-        wishlist: Option<u64>,
-    ) -> BTreeMap<String, (String, String)> {
-        let Some(appids) = self.appids_for(discord_id, wishlist) else {
-            return BTreeMap::new();
-        };
-        let data = self
-            .price_data
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.keyshop_prices_for_appids(&data.gg_deals_data, &appids)
+        if retail{
+            self.retail_prices_for_appids(&data.gg_deals_data, &appids)
+        }
+        else {
+            self.keyshop_prices_for_appids(&data.gg_deals_data, &appids)
+        }
     }
 
     fn appids_for(&self, discord_id: u64, wishlist: Option<u64>) -> Option<Vec<u32>> {
@@ -1185,19 +1175,19 @@ mod tests {
             .users
             .insert(100, BTreeMap::from([(1000, vec![1]), (2000, vec![2])]));
 
-        let all_retail = h.get_retail_prices(100, None);
+        let all_retail = h.get_prices(100, None,true);
         assert!(all_retail.contains_key("One") && all_retail.contains_key("Two"));
 
-        let only_one = h.get_retail_prices(100, Some(1000));
+        let only_one = h.get_prices(100, Some(1000),true);
         assert!(only_one.contains_key("One"));
         assert!(!only_one.contains_key("Two"));
 
-        let only_two = h.get_keyshop_prices(100, Some(2000));
+        let only_two = h.get_prices(100, Some(2000),false);
         assert!(only_two.contains_key("Two"));
         assert!(!only_two.contains_key("One"));
 
-        assert!(h.get_retail_prices(100, Some(9999)).is_empty());
-        assert!(h.get_keyshop_prices(999, None).is_empty());
+        assert!(h.get_prices(100, Some(9999),true).is_empty());
+        assert!(h.get_prices(999, None,false).is_empty());
     }
 
     #[tokio::test]
@@ -1332,7 +1322,7 @@ mod tests {
         h.gg = ggdeals_client(&base_url);
 
         let (result, retail) = tokio::join!(h.update_prices_if_stale(), async {
-            h.get_retail_prices(100, None)
+            h.get_prices(100, None,true)
         });
 
         result.unwrap();
@@ -1464,7 +1454,7 @@ mod tests {
             .users
             .insert(100, BTreeMap::from([(1000, vec![1]), (2000, vec![2])]));
 
-        let result = h.get_retail_prices(100, None);
+        let result = h.get_prices(100, None,true);
 
         assert_eq!(result.len(), 2);
         assert!(result.contains_key("One"));
@@ -1484,7 +1474,7 @@ mod tests {
             .users
             .insert(100, BTreeMap::from([(1000, vec![1]), (2000, vec![2])]));
 
-        let result = h.get_keyshop_prices(100, Some(1000));
+        let result = h.get_prices(100, Some(1000),false);
 
         assert_eq!(result.len(), 1);
         assert!(result.contains_key("One"));
@@ -1509,7 +1499,7 @@ mod tests {
 
         h.add_user(100, 2000).await.unwrap();
 
-        let result = h.get_retail_prices(100, None);
+        let result = h.get_prices(100, None,true);
         assert_eq!(result.len(), 3);
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
@@ -1544,7 +1534,7 @@ mod tests {
             .insert(1, Some(game("Game 1", Some("10.00"), None)));
 
         let (removed, prices) = tokio::join!(async { h.remove_user(100, 1000) }, async {
-            h.get_retail_prices(100, None)
+            h.get_prices(100, None, true)
         });
 
         assert!(removed);
@@ -1555,10 +1545,10 @@ mod tests {
     async fn get_prices_for_user_with_no_wishlists_returns_empty() {
         let h = handler().await;
 
-        assert!(h.get_retail_prices(100, None).is_empty());
-        assert!(h.get_keyshop_prices(100, None).is_empty());
-        assert!(h.get_retail_prices(100, Some(1000)).is_empty());
-        assert!(h.get_keyshop_prices(100, Some(1000)).is_empty());
+        assert!(h.get_prices(100, None, true).is_empty());
+        assert!(h.get_prices(100, None, false).is_empty());
+        assert!(h.get_prices(100, Some(1000), true).is_empty());
+        assert!(h.get_prices(100, Some(1000), true).is_empty());
     }
 
     #[tokio::test]

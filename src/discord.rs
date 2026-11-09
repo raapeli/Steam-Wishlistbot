@@ -46,13 +46,13 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             PriceType::Retail => ctx
                 .data()
                 .handler
-                .get_retail_prices(author_id, selected_wishlist)
+                .get_prices(author_id, selected_wishlist,true)
                 .into_iter()
                 .collect(),
             PriceType::Keyshop => ctx
                 .data()
                 .handler
-                .get_keyshop_prices(author_id, selected_wishlist)
+                .get_prices(author_id, selected_wishlist,false)
                 .into_iter()
                 .collect(),
         }
@@ -220,13 +220,13 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
                 PriceType::Retail => ctx
                     .data()
                     .handler
-                    .get_retail_prices(author_id, selected_wishlist)
+                    .get_prices(author_id, selected_wishlist,true)
                     .into_iter()
                     .collect(),
                 PriceType::Keyshop => ctx
                     .data()
                     .handler
-                    .get_keyshop_prices(author_id, selected_wishlist)
+                    .get_prices(author_id, selected_wishlist,false)
                     .into_iter()
                     .collect(),
             };
