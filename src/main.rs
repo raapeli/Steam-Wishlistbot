@@ -80,6 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = reqwest::Client::builder().build()?;
     let gg_token = env::var("GG_TOKEN").expect("env var GG_TOKEN should be set");
+    let discord_token = env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN not set");
     let db_path = env::var("DB_PATH").unwrap_or_else(|_| {
         warn!(
             "DB_PATH not provided. Using {} as db_file.",
@@ -89,7 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let handler = Arc::new(ggdeals::GGDealsHandler::new(
         client,
-        gg_token,
+         (gg_token, discord_token),
         "fi".to_string(),
         db_path,
     )?);

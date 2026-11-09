@@ -1,6 +1,6 @@
 use poise::serenity_prelude as serenity;
 use std::sync::Arc;
-use std::{env, vec};
+use std::vec;
 
 use crate::ggdeals::GGDealsHandler;
 
@@ -412,9 +412,9 @@ async fn menu(ctx: Context<'_>) -> Result<(), PoError> {
 }
 
 pub async fn run(handler: Arc<GGDealsHandler>) -> std::result::Result<(), PoError> {
-    //TODO: Move env parsing to main
-    let token = env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN not set");
 
+    let discord_token = handler.discord_token.clone();
+        
     let intents =
         serenity::GatewayIntents::non_privileged() | serenity::GatewayIntents::MESSAGE_CONTENT;
 
@@ -447,7 +447,7 @@ pub async fn run(handler: Arc<GGDealsHandler>) -> std::result::Result<(), PoErro
         })
         .build();
 
-    let client = serenity::ClientBuilder::new(token, intents)
+    let client = serenity::ClientBuilder::new(discord_token, intents)
         .framework(framework)
         .await;
     client?.start().await?;

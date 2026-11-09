@@ -270,21 +270,24 @@ impl PriceData {
 pub struct GGDealsHandler {
     gg: GGDealsClient,
     steam: SteamClient,
+    pub discord_token: String,
     wishlist_state: Arc<Mutex<WishlistState>>,
     price_data: Arc<Mutex<PriceData>>,
     db_path: PathBuf,
 }
 
+
 impl GGDealsHandler {
     pub fn new(
         client: reqwest::Client,
-        api_key: String,
+        api_keys: (String, String),
         region: String,
         db_path: impl AsRef<Path>,
     ) -> Result<Self, ApiError> {
         Ok(Self {
-            gg: GGDealsClient::new(client.clone(), api_key, region),
+            gg: GGDealsClient::new(client.clone(), api_keys.0, region),
             steam: SteamClient::new(client),
+            discord_token: api_keys.1,
             wishlist_state: Arc::new(Mutex::new(WishlistState {
                 ids: HashSet::new(),
                 users: BTreeMap::new(),
@@ -536,7 +539,7 @@ mod tests {
         ));
         GGDealsHandler::new(
             reqwest::Client::new(),
-            "test-key".to_string(),
+            ("test-key".to_string(),"".to_string()),
             "fi".to_string(),
             &path,
         )
