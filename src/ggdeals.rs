@@ -419,10 +419,10 @@ impl GGDealsHandler {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if retail{
-            self.retail_prices_for_appids(&data.gg_deals_data, &appids)
+            self.prices_for_appids(&data.gg_deals_data, &appids,true)
         }
         else {
-            self.keyshop_prices_for_appids(&data.gg_deals_data, &appids)
+            self.prices_for_appids(&data.gg_deals_data, &appids,false)
         }
     }
 
@@ -449,10 +449,11 @@ impl GGDealsHandler {
         }
     }
 
-    fn retail_prices_for_appids(
+    fn prices_for_appids(
         &self,
         gg_deals_data: &HashMap<u32, Option<GamePrices>>,
         appids: &[u32],
+        retail: bool
     ) -> BTreeMap<String, (String, String)> {
         appids
             .iter()
@@ -462,38 +463,20 @@ impl GGDealsHandler {
                 (
                     g.title.clone(),
                     (
-                        format!(
-                            "{}/{} {}",
-                            g.prices.current_retail.as_deref().unwrap_or("-"),
-                            g.prices.historical_retail.as_deref().unwrap_or("-"),
-                            currency_symbol(&g.prices.currency),
-                        ),
-                        g.url.clone(),
-                    ),
-                )
-            })
-            .collect()
-    }
-
-    fn keyshop_prices_for_appids(
-        &self,
-        gg_deals_data: &HashMap<u32, Option<GamePrices>>,
-        appids: &[u32],
-    ) -> BTreeMap<String, (String, String)> {
-        appids
-            .iter()
-            .filter_map(|appid| gg_deals_data.get(appid))
-            .filter_map(|game| game.as_ref())
-            .map(|g| {
-                (
-                    g.title.clone(),
-                    (
-                        format!(
-                            "{}/{} {}",
-                            g.prices.current_keyshops.as_deref().unwrap_or("-"),
-                            g.prices.historical_keyshops.as_deref().unwrap_or("-"),
-                            currency_symbol(&g.prices.currency),
-                        ),
+                        if retail {
+                            format!(
+                                "{}/{} {}",
+                                g.prices.current_retail.as_deref().unwrap_or("-"),
+                                g.prices.historical_retail.as_deref().unwrap_or("-"),
+                                currency_symbol(&g.prices.currency),
+                        )} else {
+                            format!(
+                                "{}/{} {}",
+                                g.prices.current_keyshops.as_deref().unwrap_or("-"),
+                                g.prices.historical_keyshops.as_deref().unwrap_or("-"),
+                                currency_symbol(&g.prices.currency),
+                            )
+                        },
                         g.url.clone(),
                     ),
                 )
@@ -1095,7 +1078,7 @@ mod tests {
 
         let formatted = {
             let data = prices(&h);
-            h.retail_prices_for_appids(&data.gg_deals_data, &[1, 2, 3, 999])
+            h.prices_for_appids(&data.gg_deals_data, &[1, 2, 3, 999],true)
         };
 
         assert_eq!(formatted.len(), 2);
@@ -1119,7 +1102,7 @@ mod tests {
 
         let formatted = {
             let data = prices(&h);
-            h.keyshop_prices_for_appids(&data.gg_deals_data, &[1, 2, 3, 999])
+            h.prices_for_appids(&data.gg_deals_data, &[1, 2, 3, 999], false)
         };
 
         assert_eq!(formatted.len(), 2);
@@ -1139,7 +1122,7 @@ mod tests {
 
         let formatted = {
             let data = prices(&h);
-            h.retail_prices_for_appids(&data.gg_deals_data, &[1])
+            h.prices_for_appids(&data.gg_deals_data, &[1],true)
         };
         let (price, _) = formatted.get("One").unwrap();
 
@@ -1155,7 +1138,7 @@ mod tests {
 
         let formatted = {
             let data = prices(&h);
-            h.keyshop_prices_for_appids(&data.gg_deals_data, &[1])
+            h.prices_for_appids(&data.gg_deals_data, &[1],false)
         };
         let (price, _) = formatted.get("One").unwrap();
 
