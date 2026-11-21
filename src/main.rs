@@ -134,16 +134,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         warn!("DISCORD_TOKEN not set. Discord service not started");
     }
 
-    //TODO: Finish cli service
+    if !env::args_os().skip(1).any(|arg| arg == "--cli") {
+        tokio::signal::ctrl_c().await?;
+        return Ok(());
+    }
+
     loop {
         print!("> ");
         io::stdout().flush()?;
 
         let mut input = String::new();
 
-        io::stdin()
-            .read_line(&mut input)
-            .expect("Failed to read line");
+        if io::stdin().read_line(&mut input)? == 0 {
+            break;
+        }
 
         let trimmed = input.trim().to_lowercase();
 

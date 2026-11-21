@@ -8,6 +8,7 @@ pub enum ApiError {
     UnsuccesfulResponse,
     Http(reqwest::Error),
     Decode(serde_json::Error),
+    Storage(std::io::Error),
 }
 
 impl fmt::Display for ApiError {
@@ -16,6 +17,7 @@ impl fmt::Display for ApiError {
             ApiError::UnsuccesfulResponse => write!(f, "Unsuccesfull response from gg.deals"),
             ApiError::Http(e) => write!(f, "HTTP error: {e}"),
             ApiError::Decode(e) => write!(f, "Deserialization error: {e}"),
+            ApiError::Storage(e) => write!(f, "Wishlist storage error: {e}"),
         }
     }
 }
@@ -25,6 +27,7 @@ impl std::error::Error for ApiError {
         match self {
             ApiError::Http(e) => Some(e),
             ApiError::Decode(e) => Some(e),
+            ApiError::Storage(e) => Some(e),
             _ => None,
         }
     }
@@ -39,6 +42,12 @@ impl From<reqwest::Error> for ApiError {
 impl From<serde_json::Error> for ApiError {
     fn from(err: serde_json::Error) -> Self {
         ApiError::Decode(err)
+    }
+}
+
+impl From<std::io::Error> for ApiError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Storage(err)
     }
 }
 

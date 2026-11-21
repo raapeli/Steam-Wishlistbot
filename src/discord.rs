@@ -349,11 +349,17 @@ async fn rmwishlist(
         return Ok(());
     };
     ctx.defer().await?;
-    ctx.data()
+    let removed = ctx
+        .data()
         .handler
-        .remove_user(ctx.author().id.get(), steam_id);
+        .remove_user(ctx.author().id.get(), steam_id)?;
 
-    ctx.reply(format!("User {steam_id} untracked")).await?;
+    let message = if removed {
+        format!("User {steam_id} untracked")
+    } else {
+        format!("You are not tracking SteamID {steam_id}.")
+    };
+    ctx.reply(message).await?;
     Ok(())
 }
 

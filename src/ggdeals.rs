@@ -210,12 +210,31 @@ impl GGDealsClient {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct WishlistState {
     users: BTreeMap<u64 /* Discord ID*/, BTreeMap<u64 /* steam ID */, Vec<u32>>>,
 }
 
 impl WishlistState {
+    fn load(path: &Path) -> Result<Self, ApiError> {
+        match std::fs::read(path) {
+            Ok(data) => Ok(serde_json::from_slice(&data)?),
+            Err(err) if err.kind() == NotFound => Ok(Self::default()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn persist(&self, path: &Path) -> Result<(), ApiError> {
+        info!("Saving wishlist data to file: {}", path.display());
+        let mut temp_path = path.as_os_str().to_os_string();
+        temp_path.push(".tmp");
+        let data = serde_json::to_vec(self)?;
+        std::fs::write(&temp_path, data)?;
+        std::fs::rename(&temp_path, path)?;
+        info!("Saving successful!");
+        Ok(())
+    }
+
     fn has_users(&self) -> bool {
         !self.users.is_empty()
     }
@@ -300,6 +319,7 @@ impl PriceData {
         self.persist(db_path);
     }
 
+    //TODO: Use tmp file and rename to make atomic
     fn persist(&self, db_path: impl AsRef<Path>) {
         let db_path = db_path.as_ref();
         match serde_json::to_vec(self) {
@@ -332,6 +352,7 @@ pub struct GGDealsHandler {
     gg: GGDealsClient,
     steam: SteamClient,
     wishlist_state: Arc<Mutex<WishlistState>>,
+    wishlist_path: PathBuf,
     price_data: Arc<Mutex<PriceData>>,
     db_path: PathBuf,
     /// Guards against multiple concurrent background retry loops.
@@ -346,14 +367,23 @@ impl GGDealsHandler {
         region: String,
         db_path: impl AsRef<Path>,
     ) -> Result<Self, ApiError> {
+        let db_path = db_path.as_ref();
+
+        #[allow(clippy::expect_used)]
+        let mut wishlist_path = db_path
+            .file_stem()
+            .expect("Non-valid db_path provided!")
+            .to_os_string();
+        wishlist_path.push(".wishlists.json");
+        let wishlist_path = PathBuf::from(wishlist_path);
+        let wishlist_state = WishlistState::load(&wishlist_path)?;
         Ok(Self {
             gg: GGDealsClient::new(client.clone(), api_key, region),
             steam: SteamClient::new(client),
-            wishlist_state: Arc::new(Mutex::new(WishlistState {
-                users: BTreeMap::new(),
-            })),
-            price_data: Arc::new(Mutex::new(PriceData::new(db_path.as_ref()))),
-            db_path: db_path.as_ref().to_path_buf(),
+            wishlist_state: Arc::new(Mutex::new(wishlist_state)),
+            wishlist_path,
+            price_data: Arc::new(Mutex::new(PriceData::new(db_path))),
+            db_path: db_path.to_path_buf(),
             background_fetch_running: Arc::new(AtomicBool::new(false)),
             deferred_ids: Arc::new(Mutex::new(BTreeSet::new())),
         })
@@ -521,13 +551,8 @@ impl GGDealsHandler {
     /// initial price fetch fails; prices are filled in later by the periodic
     /// stale refresh (or the background fetcher, when rate limited).
     pub async fn add_user(&self, discord_id: u64, steam_id: u64) -> Result<(), ApiError> {
-        let appids: &[u32] = &self.steam.fetch_wishlist(steam_id).await?;
-        self.wishlist_state
-            .lock_poison_free()
-            .users
-            .entry(discord_id)
-            .or_default()
-            .insert(steam_id, appids.to_vec());
+        let appids = self.steam.fetch_wishlist(steam_id).await?;
+        self.save_wishlist(discord_id, steam_id, appids)?;
         if let Err(e) = self.update_price_list().await {
             error!(
                 "Initial price fetch for user {discord_id}/{steam_id} failed; \
@@ -544,29 +569,43 @@ impl GGDealsHandler {
         steam_id: u64,
         appids: Vec<u32>,
     ) -> Result<(), ApiError> {
-        self.wishlist_state
-            .lock_poison_free()
+        self.save_wishlist(discord_id, steam_id, appids)?;
+        self.update_price_list().await
+    }
+
+    fn save_wishlist(
+        &self,
+        discord_id: u64,
+        steam_id: u64,
+        appids: Vec<u32>,
+    ) -> Result<(), ApiError> {
+        let mut state = self.wishlist_state.lock_poison_free();
+        let mut updated = state.clone();
+        updated
             .users
             .entry(discord_id)
             .or_default()
             .insert(steam_id, appids);
-        self.update_price_list().await
+        updated.persist(&self.wishlist_path)?;
+        *state = updated;
+        Ok(())
     }
 
-    pub fn remove_user(&self, discord_id: u64, steam_id: u64) -> bool {
-        let mut s = self.wishlist_state.lock_poison_free();
-        if let Some(wishlists) = { s.users.get_mut(&discord_id) } {
-            if wishlists.remove(&steam_id).is_none() {
-                return false;
-            }
-
-            if wishlists.is_empty() {
-                s.users.remove(&discord_id);
-            }
-            true
-        } else {
-            false
+    pub fn remove_user(&self, discord_id: u64, steam_id: u64) -> Result<bool, ApiError> {
+        let mut state = self.wishlist_state.lock_poison_free();
+        let mut updated = state.clone();
+        let Some(wishlists) = updated.users.get_mut(&discord_id) else {
+            return Ok(false);
+        };
+        if wishlists.remove(&steam_id).is_none() {
+            return Ok(false);
         }
+        if wishlists.is_empty() {
+            updated.users.remove(&discord_id);
+        }
+        updated.persist(&self.wishlist_path)?;
+        *state = updated;
+        Ok(true)
     }
 
     pub fn get_users_for(&self, discord_id: u64) -> Vec<(u64, usize)> {
@@ -1549,7 +1588,7 @@ mod tests {
             .or_default()
             .insert(2000, vec![3]);
 
-        h.remove_user(100, 2000);
+        h.remove_user(100, 2000).unwrap();
 
         assert_eq!(
             state(&h).users.get(&100),
@@ -1567,7 +1606,7 @@ mod tests {
             .or_default()
             .insert(2000, vec![3]);
 
-        h.remove_user(100, 2000);
+        h.remove_user(100, 2000).unwrap();
 
         assert!(!state(&h).users.contains_key(&100));
         assert!(h.tracked_ids().is_empty());
@@ -1580,7 +1619,7 @@ mod tests {
             .users
             .insert(100, BTreeMap::from([(1000, vec![1])]));
 
-        h.remove_user(100, 9999);
+        h.remove_user(100, 9999).unwrap();
 
         assert_eq!(
             state(&h).users.get(&100),
@@ -1596,17 +1635,17 @@ mod tests {
             .users
             .insert(100, BTreeMap::from([(1000, vec![1, 2]), (2000, vec![3])]));
 
-        assert!(h.remove_user(100, 1000));
+        assert!(h.remove_user(100, 1000).unwrap());
         assert_eq!(
             state(&h).users.get(&100),
             Some(&BTreeMap::from([(2000, vec![3])]))
         );
         assert_eq!(h.tracked_ids(), vec![3]);
 
-        assert!(!h.remove_user(100, 1000));
-        assert!(!h.remove_user(999, 9999));
+        assert!(!h.remove_user(100, 1000).unwrap());
+        assert!(!h.remove_user(999, 9999).unwrap());
 
-        assert!(h.remove_user(100, 2000));
+        assert!(h.remove_user(100, 2000).unwrap());
         assert!(!state(&h).users.contains_key(&100));
         assert!(h.tracked_ids().is_empty());
     }
@@ -2056,7 +2095,7 @@ mod tests {
     async fn remove_user_returns_false_for_nonexistent_discord() {
         let h = handler().await;
 
-        assert!(!h.remove_user(999, 1000));
+        assert!(!h.remove_user(999, 1000).unwrap());
     }
 
     #[tokio::test]
@@ -2069,7 +2108,7 @@ mod tests {
             .gg_deals_data
             .insert(1, Some(game("Game 1", Some("10.00"), None)));
 
-        let (removed, prices) = tokio::join!(async { h.remove_user(100, 1000) }, async {
+        let (removed, prices) = tokio::join!(async { h.remove_user(100, 1000).unwrap() }, async {
             h.get_prices_by_discord_id(100, None, PriceType::Retail)
         });
 
@@ -2119,7 +2158,7 @@ mod tests {
             .users
             .insert(100, BTreeMap::from([(1000, vec![1, 2]), (2000, vec![3])]));
 
-        h.remove_user(100, 1000);
+        h.remove_user(100, 1000).unwrap();
 
         assert_eq!(
             state(&h).users.get(&100),
@@ -2135,10 +2174,40 @@ mod tests {
             .users
             .insert(100, BTreeMap::from([(1000, vec![1])]));
 
-        assert!(h.remove_user(100, 1000));
+        assert!(h.remove_user(100, 1000).unwrap());
 
         assert!(!state(&h).users.contains_key(&100));
         assert!(h.tracked_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wishlist_changes_survive_restarts() {
+        let path = temp_db_path();
+        let handler = handler_at(&path);
+        handler.track_appids(100, 2000, vec![]).await.unwrap();
+        handler.track_appids(100, 3000, vec![]).await.unwrap();
+        drop(handler);
+
+        let handler = handler_at(&path);
+        assert_eq!(handler.get_users_for(100), vec![(2000, 0), (3000, 0)]);
+        assert!(handler.remove_user(100, 2000).unwrap());
+        drop(handler);
+
+        let handler = handler_at(&path);
+        assert_eq!(handler.get_users_for(100), vec![(3000, 0)]);
+        std::fs::remove_file(&handler.wishlist_path).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_wishlist_write_leaves_tracking_unchanged() {
+        let path = temp_db_path().join("prices.json");
+        let handler = handler_at(path);
+
+        let result = handler.track_appids(100, 2000, vec![]).await;
+
+        assert!(matches!(result, Err(ApiError::Storage(_))));
+        assert!(handler.get_users_for(100).is_empty());
     }
 
     #[tokio::test]
