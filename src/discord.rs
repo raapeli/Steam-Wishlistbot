@@ -300,8 +300,14 @@ pub async fn register(ctx: Context<'_>) -> Result<(), PoError> {
 #[poise::command(slash_command, prefix_command)]
 async fn addwishlist(
     ctx: Context<'_>,
-    #[description = "SteamID64 to track"] steam_id: u64,
+    #[description = "SteamID64 to track"] steam_id: String,
 ) -> Result<(), PoError> {
+    // SteamID64 values exceed the range of Discord integer options.
+    let Ok(steam_id) = steam_id.parse::<u64>() else {
+        ctx.reply("Enter your SteamID64 as a decimal number.")
+            .await?;
+        return Ok(());
+    };
     ctx.defer().await?;
     ctx.data()
         .handler
@@ -316,8 +322,13 @@ async fn addwishlist(
 #[poise::command(slash_command, prefix_command)]
 async fn rmwishlist(
     ctx: Context<'_>,
-    #[description = "SteamID64 to untrack"] steam_id: u64,
+    #[description = "SteamID64 to untrack"] steam_id: String,
 ) -> Result<(), PoError> {
+    let Ok(steam_id) = steam_id.parse::<u64>() else {
+        ctx.reply("Enter the SteamID64 as a decimal number.")
+            .await?;
+        return Ok(());
+    };
     ctx.defer().await?;
     ctx.data()
         .handler
@@ -436,6 +447,22 @@ pub async fn run(handler: Arc<GGDealsHandler>, token: String) -> Result<(), PoEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wishlist_slash_commands_register_steam_ids_as_text() {
+        for command in [addwishlist(), rmwishlist()] {
+            let slash_command = command.create_as_slash_command();
+            let schema = serde_json::to_value(slash_command);
+            let Ok(schema) = schema else {
+                panic!("Failed to serialize {}", command.name);
+            };
+            assert_eq!(schema["options"][0]["name"], "steam_id");
+            assert_eq!(
+                schema["options"][0]["type"],
+                u8::from(serenity::CommandOptionType::String)
+            );
+        }
+    }
 
     #[test]
     fn price_type_display_title() {
