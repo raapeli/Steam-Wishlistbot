@@ -318,11 +318,30 @@ async fn addwishlist(
     Ok(())
 }
 
+async fn autocomplete_tracked_wishlists<'a>(
+    ctx: Context<'_>,
+    partial: &'a str,
+) -> impl Iterator<Item = serenity::AutocompleteChoice> + use<'a> {
+    ctx.data()
+        .handler
+        .get_users_for(ctx.author().id.get())
+        .into_iter()
+        .filter_map(move |(steam_id, count)| {
+            let id = steam_id.to_string();
+            id.starts_with(partial).then(|| {
+                serenity::AutocompleteChoice::new(format!("SteamID {id} ({count} games)"), id)
+            })
+        })
+        .take(25)
+}
+
 /// Remove a steam user from being tracked
 #[poise::command(slash_command, prefix_command)]
 async fn rmwishlist(
     ctx: Context<'_>,
-    #[description = "SteamID64 to untrack"] steam_id: String,
+    #[description = "SteamID64 to untrack"]
+    #[autocomplete = "autocomplete_tracked_wishlists"]
+    steam_id: String,
 ) -> Result<(), PoError> {
     let Ok(steam_id) = steam_id.parse::<u64>() else {
         ctx.reply("Enter the SteamID64 as a decimal number.")
@@ -460,6 +479,12 @@ mod tests {
             assert_eq!(
                 schema["options"][0]["type"],
                 u8::from(serenity::CommandOptionType::String)
+            );
+            assert_eq!(
+                schema["options"][0]["autocomplete"]
+                    .as_bool()
+                    .unwrap_or(false),
+                command.name == "rmwishlist"
             );
         }
     }
