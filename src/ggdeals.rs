@@ -604,6 +604,14 @@ impl GGDealsHandler {
         self.prices_for_appids(&data.gg_deals_data, &appids, price_type)
     }
 
+    pub fn has_uncached_prices(&self, discord_id: u64, wishlist: Option<u64>) -> bool {
+        let Some(appids) = self.appids_for(discord_id, wishlist) else {
+            return false;
+        };
+        let data = self.price_data.lock_poison_free();
+        appids.iter().any(|id| !data.gg_deals_data.contains_key(id))
+    }
+
     fn appids_for(&self, discord_id: u64, wishlist: Option<u64>) -> Option<Vec<u32>> {
         let s = self.wishlist_state.lock_poison_free();
         match wishlist {
@@ -1375,7 +1383,11 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         assert_eq!(deferred(&h), vec![1]);
-        assert_eq!(prices(&h).last_updated_timestamp, cached_at, "a rate-limited background run must not mark the cache fresh");
+        assert_eq!(
+            prices(&h).last_updated_timestamp,
+            cached_at,
+            "a rate-limited background run must not mark the cache fresh"
+        );
     }
 
     #[tokio::test]

@@ -78,6 +78,33 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         ];
 
         let user_wishlists = state.ctx_data.handler.get_users_for(state.author_id);
+        let description = if total_items > 0 {
+            format!(
+                "Page {} of {} · Current price / historical low",
+                state.page + 1,
+                state.total_pages
+            )
+        } else if user_wishlists.is_empty() {
+            "Track a Steam wishlist with `/addwishlist` to see prices.".to_string()
+        } else {
+            let has_games = user_wishlists.iter().any(|&(id, count)| {
+                state
+                    .selected_wishlist
+                    .is_none_or(|selected| selected == id)
+                    && count > 0
+            });
+            if !has_games {
+                "There are no games in this wishlist view.".to_string()
+            } else if state
+                .ctx_data
+                .handler
+                .has_uncached_prices(state.author_id, state.selected_wishlist)
+            {
+                "Prices are pending. Check again shortly.".to_string()
+            } else {
+                "No prices are available for these games.".to_string()
+            }
+        };
         for (steamid, count) in user_wishlists {
             wishlist_options.push(
                 serenity::CreateSelectMenuOption::new(
@@ -99,11 +126,11 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         let sel_bar = serenity::CreateActionRow::SelectMenu(select_menu);
         let embed = serenity::CreateEmbed::new()
             .title(state.price_type.display_title())
-            .description(format!("cur page {}", state.page))
+            .description(description)
             .fields(
                 page_items
                     .iter()
-                    .map(|x| (&x.title, format!("[{}]({})", x.title, x.url), true)),
+                    .map(|x| (&x.title, format!("[{}]({})", x.price, x.url), true)),
             )
             .footer(serenity::CreateEmbedFooter::new("GGDealsHandler bot"))
             .timestamp(serenity::Timestamp::from(
