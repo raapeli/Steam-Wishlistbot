@@ -2,3 +2,4 @@
 *.*
 !*.rs
 !.gitignore
+!/README.md
