@@ -2,92 +2,58 @@ use poise::serenity_prelude as serenity;
 use std::sync::Arc;
 use std::vec;
 
+use crate::common::{PriceEntry, PriceType};
 use crate::ggdeals::GGDealsHandler;
 
 struct Data {
     handler: Arc<GGDealsHandler>,
 }
+
+struct PageState<'a> {
+    page: usize,
+    all_prices: &'a [PriceEntry],
+    price_type: PriceType,
+    total_pages: usize,
+    author_id: u64,
+    selected_wishlist: Option<u64>,
+    ctx_data: &'a Data,
+}
+
 type PoError = Box<dyn std::error::Error + Send + Sync>;
 type Context<'a> = poise::Context<'a, Data, PoError>;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PriceType {
-    Retail,
-    Keyshop,
-}
-
-impl PriceType {
-    fn display_title(&self) -> &'static str {
-        match self {
-            PriceType::Retail => "Retail prices",
-            PriceType::Keyshop => "Keyshop prices",
-        }
-    }
-
-    fn all_variants() -> &'static [Self] {
-        &[Self::Retail, Self::Keyshop]
-    }
-
-    fn custom_id(&self) -> String {
-        match self {
-            Self::Retail => "view_retail".to_string(),
-            Self::Keyshop => "view_keyshop".to_string(),
-        }
-    }
-}
+const ITEMS_PER_PAGE: usize = 21;
 
 async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Result<(), PoError> {
     let mut price_type = initial_price_type;
     let author_id = ctx.author().id.get();
     let mut selected_wishlist: Option<u64> = None;
 
-    let mut all_prices: Vec<(String, (String, String))> = {
-        match price_type {
-            PriceType::Retail => ctx
-                .data()
-                .handler
-                .get_prices(author_id, selected_wishlist,true)
-                .into_iter()
-                .collect(),
-            PriceType::Keyshop => ctx
-                .data()
-                .handler
-                .get_prices(author_id, selected_wishlist,false)
-                .into_iter()
-                .collect(),
-        }
-    };
+    let mut all_prices: Vec<PriceEntry> =
+        ctx.data()
+            .handler
+            .get_prices_by_discord_id(author_id, selected_wishlist, price_type);
     let mut total_items = all_prices.len();
-    let items_per_page = 21;
-    let mut total_pages = total_items.div_ceil(items_per_page);
+    let mut total_pages = total_items.div_ceil(ITEMS_PER_PAGE);
     let mut current_page = 0;
 
-    //TODO: Look into this
-    #[allow(clippy::too_many_arguments)]
     async fn make_page_reply(
-        page: usize,
-        all_prices: &[(String, (String, String))],
-        price_type: PriceType,
-        items_per_page: usize,
-        total_pages: usize,
-        author_id: u64,
-        selected_wishlist: Option<u64>,
-        ctx_data: &Data,
+        state: PageState<'_>,
     ) -> (serenity::CreateEmbed, Vec<serenity::CreateActionRow>) {
-        let total_items = all_prices.len();
-        let start = page * items_per_page;
-        let end = std::cmp::min(start + items_per_page, total_items);
-        let page_items = &all_prices[start..end];
+        let total_items = state.all_prices.len();
+        let start = state.page * ITEMS_PER_PAGE;
+        let end = std::cmp::min(start + ITEMS_PER_PAGE, total_items);
+        let page_items = &state.all_prices[start..end];
 
         let prev_btn = serenity::CreateButton::new("prev_btn")
             .label("prev")
             .style(serenity::ButtonStyle::Secondary)
-            .disabled(page == 0);
+            .disabled(state.page == 0);
 
         let next_btn = serenity::CreateButton::new("next_btn")
             .label("next")
             .style(serenity::ButtonStyle::Secondary)
-            .disabled(page >= total_pages.saturating_sub(1));
+            .disabled(state.page >= state.total_pages.saturating_sub(1));
 
         let nav_buttons = serenity::CreateActionRow::Buttons(vec![prev_btn, next_btn]);
 
@@ -96,7 +62,7 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             .map(|variant| {
                 serenity::CreateSelectMenuOption::new(variant.display_title(), variant.custom_id())
                     .description(format!("View prices from {}", variant.display_title()))
-                    .default_selection(*variant == price_type)
+                    .default_selection(*variant == state.price_type)
             })
             .collect();
 
@@ -108,17 +74,44 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         let mut wishlist_options = vec![
             serenity::CreateSelectMenuOption::new("All my wishlists", "all_wishlists")
                 .description("Combine every registered steamid")
-                .default_selection(selected_wishlist.is_none()),
+                .default_selection(state.selected_wishlist.is_none()),
         ];
 
-        let user_wishlists = ctx_data.handler.get_users_for(author_id);
+        let user_wishlists = state.ctx_data.handler.get_users_for(state.author_id);
+        let description = if total_items > 0 {
+            format!(
+                "Page {} of {} · Current price / historical low",
+                state.page + 1,
+                state.total_pages
+            )
+        } else if user_wishlists.is_empty() {
+            "Track a Steam wishlist with `/addwishlist` to see prices.".to_string()
+        } else {
+            let has_games = user_wishlists.iter().any(|&(id, count)| {
+                state
+                    .selected_wishlist
+                    .is_none_or(|selected| selected == id)
+                    && count > 0
+            });
+            if !has_games {
+                "There are no games in this wishlist view.".to_string()
+            } else if state
+                .ctx_data
+                .handler
+                .has_uncached_prices(state.author_id, state.selected_wishlist)
+            {
+                "Prices are pending. Check again shortly.".to_string()
+            } else {
+                "No prices are available for these games.".to_string()
+            }
+        };
         for (steamid, count) in user_wishlists {
             wishlist_options.push(
                 serenity::CreateSelectMenuOption::new(
                     format!("SteamID {steamid} ({count} game(s))"),
                     format!("user_{steamid}"),
                 )
-                .default_selection(selected_wishlist == Some(steamid)),
+                .default_selection(state.selected_wishlist == Some(steamid)),
             );
         }
 
@@ -132,31 +125,30 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         let wish_bar = serenity::CreateActionRow::SelectMenu(wishlist_menu);
         let sel_bar = serenity::CreateActionRow::SelectMenu(select_menu);
         let embed = serenity::CreateEmbed::new()
-            .title(price_type.display_title())
-            .description(format!("cur page {}", page))
+            .title(state.price_type.display_title())
+            .description(description)
             .fields(
                 page_items
                     .iter()
-                    .map(|(title, (price, url))| (title, format!("[{price}]({url})"), true)),
+                    .map(|x| (&x.title, format!("[{}]({})", x.price, x.url), true)),
             )
             .footer(serenity::CreateEmbedFooter::new("GGDealsHandler bot"))
             .timestamp(serenity::Timestamp::from(
-                ctx_data.handler.get_last_refresh(),
+                state.ctx_data.handler.get_last_refresh(),
             ));
 
         (embed, vec![nav_buttons, sel_bar, wish_bar])
     }
 
-    let (embed, components) = make_page_reply(
-        current_page,
-        &all_prices,
+    let (embed, components) = make_page_reply(PageState {
+        page: current_page,
+        all_prices: &all_prices,
         price_type,
-        items_per_page,
         total_pages,
         author_id,
-        None,
-        ctx.data(),
-    )
+        selected_wishlist,
+        ctx_data: ctx.data(),
+    })
     .await;
 
     let reply = ctx
@@ -179,7 +171,7 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         let option = press.data.custom_id.as_str();
         if option == "prev_btn" {
             current_page = current_page.saturating_sub(1)
-        } else if option == "next_btn" && current_page < total_pages - 1 {
+        } else if option == "next_btn" && current_page < total_pages.saturating_sub(1) {
             current_page += 1;
         } else {
             let selected_id =
@@ -216,36 +208,26 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
         }
 
         if changed_view {
-            all_prices = match price_type {
-                PriceType::Retail => ctx
-                    .data()
-                    .handler
-                    .get_prices(author_id, selected_wishlist,true)
-                    .into_iter()
-                    .collect(),
-                PriceType::Keyshop => ctx
-                    .data()
-                    .handler
-                    .get_prices(author_id, selected_wishlist,false)
-                    .into_iter()
-                    .collect(),
-            };
+            all_prices = ctx.data().handler.get_prices_by_discord_id(
+                author_id,
+                selected_wishlist,
+                price_type,
+            );
 
             total_items = all_prices.len();
-            total_pages = total_items.div_ceil(items_per_page);
+            total_pages = total_items.div_ceil(ITEMS_PER_PAGE);
             current_page = 0;
         }
 
-        let (embed, components) = make_page_reply(
-            current_page,
-            &all_prices,
+        let (embed, components) = make_page_reply(PageState {
+            page: current_page,
+            all_prices: &all_prices,
             price_type,
-            items_per_page,
             total_pages,
             author_id,
             selected_wishlist,
-            ctx.data(),
-        )
+            ctx_data: ctx.data(),
+        })
         .await;
 
         press
@@ -260,16 +242,15 @@ async fn paginate_prices(ctx: Context<'_>, initial_price_type: PriceType) -> Res
             .await?;
     }
 
-    let (embed, _) = make_page_reply(
-        current_page,
-        &all_prices,
+    let (embed, _) = make_page_reply(PageState {
+        page: current_page,
+        all_prices: &all_prices,
         price_type,
-        items_per_page,
         total_pages,
         author_id,
         selected_wishlist,
-        ctx.data(),
-    )
+        ctx_data: ctx.data(),
+    })
     .await;
     reply
         .edit(
@@ -319,8 +300,14 @@ pub async fn register(ctx: Context<'_>) -> Result<(), PoError> {
 #[poise::command(slash_command, prefix_command)]
 async fn addwishlist(
     ctx: Context<'_>,
-    #[description = "SteamID64 to track"] steam_id: u64,
+    #[description = "SteamID64 to track"] steam_id: String,
 ) -> Result<(), PoError> {
+    // SteamID64 values exceed the range of Discord integer options.
+    let Ok(steam_id) = steam_id.parse::<u64>() else {
+        ctx.reply("Enter your SteamID64 as a decimal number.")
+            .await?;
+        return Ok(());
+    };
     ctx.defer().await?;
     ctx.data()
         .handler
@@ -331,18 +318,48 @@ async fn addwishlist(
     Ok(())
 }
 
+async fn autocomplete_tracked_wishlists<'a>(
+    ctx: Context<'_>,
+    partial: &'a str,
+) -> impl Iterator<Item = serenity::AutocompleteChoice> + use<'a> {
+    ctx.data()
+        .handler
+        .get_users_for(ctx.author().id.get())
+        .into_iter()
+        .filter_map(move |(steam_id, count)| {
+            let id = steam_id.to_string();
+            id.starts_with(partial).then(|| {
+                serenity::AutocompleteChoice::new(format!("SteamID {id} ({count} games)"), id)
+            })
+        })
+        .take(25)
+}
+
 /// Remove a steam user from being tracked
 #[poise::command(slash_command, prefix_command)]
 async fn rmwishlist(
     ctx: Context<'_>,
-    #[description = "SteamID64 to untrack"] steam_id: u64,
+    #[description = "SteamID64 to untrack"]
+    #[autocomplete = "autocomplete_tracked_wishlists"]
+    steam_id: String,
 ) -> Result<(), PoError> {
+    let Ok(steam_id) = steam_id.parse::<u64>() else {
+        ctx.reply("Enter the SteamID64 as a decimal number.")
+            .await?;
+        return Ok(());
+    };
     ctx.defer().await?;
-    ctx.data()
+    let removed = ctx
+        .data()
         .handler
-        .remove_user(ctx.author().id.get(), steam_id);
+        .remove_user(ctx.author().id.get(), steam_id)?;
 
-    ctx.reply(format!("User {steam_id} untracked")).await?;
+    let message = if removed {
+        format!("User {steam_id} untracked")
+    } else {
+        format!("You are not tracking SteamID {steam_id}.")
+    };
+    ctx.reply(message).await?;
     Ok(())
 }
 
@@ -411,10 +428,7 @@ async fn menu(ctx: Context<'_>) -> Result<(), PoError> {
     Ok(())
 }
 
-pub async fn run(handler: Arc<GGDealsHandler>) -> std::result::Result<(), PoError> {
-
-    let discord_token = handler.discord_token.clone();
-        
+pub async fn run(handler: Arc<GGDealsHandler>, token: String) -> Result<(), PoError> {
     let intents =
         serenity::GatewayIntents::non_privileged() | serenity::GatewayIntents::MESSAGE_CONTENT;
 
@@ -447,7 +461,7 @@ pub async fn run(handler: Arc<GGDealsHandler>) -> std::result::Result<(), PoErro
         })
         .build();
 
-    let client = serenity::ClientBuilder::new(discord_token, intents)
+    let client = serenity::ClientBuilder::new(token, intents)
         .framework(framework)
         .await;
     client?.start().await?;
@@ -458,6 +472,28 @@ pub async fn run(handler: Arc<GGDealsHandler>) -> std::result::Result<(), PoErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wishlist_slash_commands_register_steam_ids_as_text() {
+        for command in [addwishlist(), rmwishlist()] {
+            let slash_command = command.create_as_slash_command();
+            let schema = serde_json::to_value(slash_command);
+            let Ok(schema) = schema else {
+                panic!("Failed to serialize {}", command.name);
+            };
+            assert_eq!(schema["options"][0]["name"], "steam_id");
+            assert_eq!(
+                schema["options"][0]["type"],
+                u8::from(serenity::CommandOptionType::String)
+            );
+            assert_eq!(
+                schema["options"][0]["autocomplete"]
+                    .as_bool()
+                    .unwrap_or(false),
+                command.name == "rmwishlist"
+            );
+        }
+    }
 
     #[test]
     fn price_type_display_title() {

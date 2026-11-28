@@ -7,4 +7,10 @@ services:
       - .env
     environment:
       - RUST_LOG=info
+      - DB_PATH=/var/lib/wishlistbot/prices.json
+    volumes:
+      - wishlistbot-data:/var/lib/wishlistbot
     restart: unless-stopped
+
+volumes:
+  wishlistbot-data:

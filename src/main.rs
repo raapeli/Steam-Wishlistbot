@@ -7,30 +7,40 @@ use std::sync::Arc;
 use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
+mod common;
 mod discord;
 mod ggdeals;
 mod steam;
+
+#[cfg(test)]
+mod test_support;
 
 const DEFAULT_DB_PATH: &str = "./test.json";
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-type ServiceFn = fn(
-    Arc<ggdeals::GGDealsHandler>,
-) -> BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>>;
+type ServiceFn =
+    fn(ServiceConfig) -> BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>>;
 
-async fn supervice_service(
-    name: &'static str,
-    service_fn: ServiceFn,
-    handler: Arc<ggdeals::GGDealsHandler>,
-) {
+#[derive(Debug, Clone)]
+enum ServiceConfig {
+    Updater {
+        handler: Arc<ggdeals::GGDealsHandler>,
+    },
+    Discord {
+        handler: Arc<ggdeals::GGDealsHandler>,
+        token: String,
+    },
+}
+
+async fn supervise_service(name: &'static str, service_fn: ServiceFn, config: ServiceConfig) {
     let mut delay = std::time::Duration::from_secs(1);
     info!("Starting service {name}...");
 
     loop {
-        match service_fn(handler.clone()).await {
+        match service_fn(config.clone()).await {
             Ok(_) => {
-                info!("Service {} completed succesfully", name);
+                info!("Service {} completed successfully", name);
                 delay = std::time::Duration::from_secs(1);
             }
             Err(err) => {
@@ -48,23 +58,30 @@ async fn supervice_service(
 }
 
 fn run_discord_bot(
-    handler: Arc<ggdeals::GGDealsHandler>,
+    config: ServiceConfig,
 ) -> BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
-    Box::pin(discord::run(handler))
+    Box::pin(async move {
+        let ServiceConfig::Discord { handler, token } = config else {
+            return Err("Discord service ran with wrong config".into());
+        };
+        discord::run(handler, token).await
+    })
 }
 
 fn run_update_service(
-    handler: Arc<ggdeals::GGDealsHandler>,
+    config: ServiceConfig,
 ) -> BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>> {
     Box::pin(async move {
+        let ServiceConfig::Updater { handler } = config else {
+            return Err("Updater service ran with wrong config".into());
+        };
         let period = std::time::Duration::from_secs(60 * 3);
         let mut timer = tokio::time::interval(period);
 
         loop {
             timer.tick().await;
-            {
-                handler.update_prices_if_stale().await?;
-            }
+            info!("Running bg updater!");
+            handler.update_prices_if_stale().await?;
         }
     })
 }
@@ -79,8 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
 
     let client = reqwest::Client::builder().build()?;
-    let gg_token = env::var("GG_TOKEN").expect("env var GG_TOKEN should be set");
-    let discord_token = env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN not set");
+    let gg_token = env::var("GG_TOKEN")?;
     let db_path = env::var("DB_PATH").unwrap_or_else(|_| {
         warn!(
             "DB_PATH not provided. Using {} as db_file.",
@@ -90,35 +106,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let handler = Arc::new(ggdeals::GGDealsHandler::new(
         client,
-         (gg_token, discord_token),
+        gg_token,
         "fi".to_string(),
         db_path,
     )?);
 
     // Spawn services
 
-    tokio::spawn(supervice_service(
+    tokio::spawn(supervise_service(
         "GGDeals updater",
         run_update_service,
-        handler.clone(),
+        ServiceConfig::Updater {
+            handler: handler.clone(),
+        },
     ));
 
-    tokio::spawn(supervice_service(
-        "Discord bot",
-        run_discord_bot,
-        handler.clone(),
-    ));
+    if let Ok(token) = env::var("DISCORD_TOKEN") {
+        tokio::spawn(supervise_service(
+            "Discord bot",
+            run_discord_bot,
+            ServiceConfig::Discord {
+                handler: handler.clone(),
+                token,
+            },
+        ));
+    } else {
+        warn!("DISCORD_TOKEN not set. Discord service not started");
+    }
 
-    //TODO: Finish cli service
+    if !env::args_os().skip(1).any(|arg| arg == "--cli") {
+        tokio::signal::ctrl_c().await?;
+        return Ok(());
+    }
+
     loop {
         print!("> ");
-        io::stdout().flush().unwrap();
+        io::stdout().flush()?;
 
         let mut input = String::new();
 
-        io::stdin()
-            .read_line(&mut input)
-            .expect("Failed to read line");
+        if io::stdin().read_line(&mut input)? == 0 {
+            break;
+        }
 
         let trimmed = input.trim().to_lowercase();
 
@@ -131,6 +160,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             handler.update_prices_if_stale().await?;
         } else if trimmed == "print" {
             println!("{}", handler.ser());
+        } else if trimmed == "overflow" {
+            handler.track_appids(1, 1, (1000..3000).collect()).await?;
         }
     }
     Ok(())
