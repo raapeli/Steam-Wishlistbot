@@ -370,12 +370,12 @@ impl GGDealsHandler {
         let db_path = db_path.as_ref();
 
         #[allow(clippy::expect_used)]
-        let mut wishlist_path = db_path
+        let mut wishlist_filename = db_path
             .file_stem()
             .expect("Non-valid db_path provided!")
             .to_os_string();
-        wishlist_path.push(".wishlists.json");
-        let wishlist_path = PathBuf::from(wishlist_path);
+        wishlist_filename.push(".wishlists.json");
+        let wishlist_path = db_path.with_file_name(wishlist_filename);
         let wishlist_state = WishlistState::load(&wishlist_path)?;
         Ok(Self {
             gg: GGDealsClient::new(client.clone(), api_key, region),
@@ -2186,6 +2186,8 @@ mod tests {
         let handler = handler_at(&path);
         handler.track_appids(100, 2000, vec![]).await.unwrap();
         handler.track_appids(100, 3000, vec![]).await.unwrap();
+        let wishlist_path = path.with_extension("wishlists.json");
+        assert!(wishlist_path.is_file());
         drop(handler);
 
         let handler = handler_at(&path);
@@ -2195,7 +2197,7 @@ mod tests {
 
         let handler = handler_at(&path);
         assert_eq!(handler.get_users_for(100), vec![(3000, 0)]);
-        std::fs::remove_file(&handler.wishlist_path).unwrap();
+        std::fs::remove_file(wishlist_path).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
